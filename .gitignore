@@ -1,0 +1,16 @@
+# Kernel build artifacts
+*.o
+*.ko
+*.mod.c
+*.mod.o
+*.mod
+*.order
+*.symvers
+*.cmd
+.tmp_versions/
+Module.symvers
+modules.order
+.module-common.o
+
+# Binaries
+user_test
