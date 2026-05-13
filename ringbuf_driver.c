@@ -8,6 +8,7 @@
 #include <linux/uaccess.h>
 #include <linux/mutex.h>
 #include <linux/wait.h>
+#include <linux/poll.h>
 #include <linux/version.h>
 
 #include "ringbuf_ioctl.h"
@@ -162,7 +163,23 @@ static long ringbuf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg
     return -EINVAL;
 }
 
+static __poll_t ringbuf_poll(struct file *filp, poll_table *wait) {
+    struct ringbuf_channel *chan = filp->private_data;
+    __poll_t mask = 0;
+    if (!chan) return EPOLLERR;
+
+    poll_wait(filp, &chan->read_queue, wait);
+    poll_wait(filp, &chan->write_queue, wait);
+
+    if (mutex_lock_interruptible(&chan->lock)) return EPOLLERR;
+    if (chan->count > 0) mask |= EPOLLIN | EPOLLRDNORM;
+    if (chan->count < chan->capacity) mask |= EPOLLOUT | EPOLLWRNORM;
+    mutex_unlock(&chan->lock);
+    return mask;
+}
+
 static const struct file_operations ringbuf_fops = {
+    .poll           = ringbuf_poll,
     .owner          = THIS_MODULE,
     .open           = ringbuf_open,
     .release        = ringbuf_release,
