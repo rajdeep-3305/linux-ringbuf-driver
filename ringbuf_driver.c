@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-2.0
 /**
  * @file ringbuf_driver.c
  * @brief High-concurrency, multi-channel Linux Character Device Driver with

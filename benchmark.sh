@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0
 # ==============================================================================
 # benchmark.sh - Automated Validation & Benchmarking for ringbuf_driver
 # Author: Rajdeep Biswas <rajdeepbiswas3305@gmail.com>

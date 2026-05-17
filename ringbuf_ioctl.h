@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-2.0 */
 #ifndef RINGBUF_IOCTL_H
 #define RINGBUF_IOCTL_H
 
