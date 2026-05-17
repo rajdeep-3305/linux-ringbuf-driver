@@ -23,4 +23,11 @@ clean:
 	$(MAKE) -C $(KDIR) M=$(PWD) clean
 	rm -f user_test
 
-.PHONY: all modules clean
+load:
+	sudo insmod ringbuf_driver.ko
+	sudo chmod 666 /dev/ringbuf*
+
+unload:
+	sudo rmmod ringbuf_driver
+
+.PHONY: all modules clean load unload

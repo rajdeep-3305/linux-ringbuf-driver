@@ -1,0 +1,34 @@
+name: Linux Kernel Driver CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-and-test:
+    name: Build Kernel Module & Test Suite
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Toolchain and Linux Kernel Headers
+        run:
+          sudo apt-get update
+          sudo apt-get install -y build-essential linux-headers-generic clang llvm
+
+      - name: Build User-Space Validation Suite
+        run: |
+          gcc -Wall -Werror -O2 -pthread user_test.c -o user_test
+          echo "User-space test suite compiled successfully."
+
+      - name: Build Kernel Module (Out-of-tree)
+        run: |
+          KVER=$(ls /lib/modules | tail -n 1)
+          echo "Building against kernel headers: ${KVER}"
+          make KDIR="/lib/modules/${KVER}/build" modules
+          ls -lh ringbuf_driver.ko
+          echo "Kernel module built successfully."
