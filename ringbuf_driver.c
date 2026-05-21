@@ -1,57 +1,48 @@
 // SPDX-License-Identifier: GPL-2.0
-/**
- * @file ringbuf_driver.c
- * @brief High-concurrency, multi-channel Linux Character Device Driver with
- *        Circular Ring Buffering, .poll (epoll/select) support, sysfs diagnostics,
- *        dynamic watermark thresholds, and IOCTL telemetry.
- * @author Rajdeep Biswas <rajdeepbiswas3305@gmail.com>
+/*
+ * Multi-channel circular ring buffer character device driver.
  *
- * Architecture Highlights:
- *  - Multi-Channel Minor Devices: Allocates 4 independent isolated ring buffers (/dev/ringbuf0..3).
- *  - Event-Driven I/O (.poll): Implements poll_wait on dual wait-queues for epoll/select multiplexing.
- *  - Sysfs Observability & Control:
- *      * stats (RO): Live metrics (capacity, utilization %, offsets, I/O counters, dropped frames).
- *      * clear (WO): Shell-accessible atomic buffer flush (echo 1 > clear).
- *      * watermark (RW): Dynamic buffer pressure threshold configuration (1-99%).
- *  - High-Watermark Detection: Proactively flags load spikes (>watermark threshold) with rate-limited kernel warnings.
- *  - Thread-Safe Serialization: Uses kernel mutexes to safeguard user/kernel copy operations.
+ * Exposes NUM_CHANNELS independent FIFO channels as /dev/ringbuf[0..3].
+ * Each channel supports blocking and non-blocking I/O, epoll/select
+ * multiplexing through .poll, sysfs telemetry and a small ioctl surface.
+ *
+ * Design decisions and trade-offs are documented in docs/DESIGN.md.
+ *
+ * Copyright (C) 2026 Rajdeep Biswas <rajdeepbiswas3305@gmail.com>
  */
 
-#include <linux/init.h>
-#include <linux/module.h>
-#include <linux/kernel.h>
-#include <linux/fs.h>
 #include <linux/cdev.h>
 #include <linux/device.h>
+#include <linux/fs.h>
+#include <linux/init.h>
+#include <linux/kernel.h>
+#include <linux/log2.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/poll.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
-#include <linux/mutex.h>
-#include <linux/wait.h>
-#include <linux/poll.h>
 #include <linux/version.h>
+#include <linux/wait.h>
 
 #include "ringbuf_ioctl.h"
 
 #define DRIVER_NAME "ringbuf"
 #define CLASS_NAME "ringbuf_class"
-#define DEFAULT_CAPACITY (64 * 1024) /* 64 KB per channel */
+
+#define DEFAULT_CAPACITY (64 * 1024)
+#define MIN_CAPACITY (4 * 1024)
+#define MAX_CAPACITY (16 * 1024 * 1024)
 #define DEFAULT_WATERMARK_PERCENT 80
 
-MODULE_LICENSE("GPL");
-MODULE_AUTHOR("Rajdeep Biswas <rajdeepbiswas3305@gmail.com>");
-MODULE_DESCRIPTION(
-	"Multi-Channel Circular Ring Buffer Character Device Driver with epoll & sysfs");
-MODULE_VERSION("2.1");
-
 static int buffer_size = DEFAULT_CAPACITY;
-module_param(buffer_size, int, 0644);
+module_param(buffer_size, int, 0444);
 MODULE_PARM_DESC(buffer_size,
-		 "Channel buffer capacity in bytes (default 64KB)");
+		 "Per-channel capacity in bytes (power of two, 4 KiB..16 MiB)");
 
-static bool debug_log = false;
+static bool debug_log;
 module_param(debug_log, bool, 0644);
-MODULE_PARM_DESC(debug_log,
-		 "Enable verbose kernel debug logging (default: false)");
+MODULE_PARM_DESC(debug_log, "Enable verbose debug logging");
 
 struct ringbuf_channel {
 	int id;
@@ -197,18 +188,16 @@ ATTRIBUTE_GROUPS(ringbuf);
 
 static int ringbuf_open(struct inode *inode, struct file *filp)
 {
-	int minor = iminor(inode);
+	unsigned int minor = iminor(inode);
 
-	if (minor >= NUM_CHANNELS) {
-		pr_err("ringbuf: Invalid minor number %d requested (max %d)\n",
-		       minor, NUM_CHANNELS - 1);
+	if (minor >= NUM_CHANNELS)
 		return -ENODEV;
-	}
 
 	filp->private_data = &g_channels[minor];
+
 	if (debug_log)
-		pr_info("ringbuf%d: Device opened by PID %d\n", minor,
-			current->pid);
+		pr_info("ringbuf%u: opened by %s (pid %d)\n", minor,
+			current->comm, task_pid_nr(current));
 
 	return 0;
 }
@@ -216,9 +205,10 @@ static int ringbuf_open(struct inode *inode, struct file *filp)
 static int ringbuf_release(struct inode *inode, struct file *filp)
 {
 	struct ringbuf_channel *chan = filp->private_data;
+
 	if (debug_log && chan)
-		pr_info("ringbuf%d: Device closed by PID %d\n", chan->id,
-			current->pid);
+		pr_info("ringbuf%d: closed by pid %d\n", chan->id,
+			task_pid_nr(current));
 
 	return 0;
 }
@@ -574,3 +564,8 @@ static void __exit ringbuf_exit(void)
 
 module_init(ringbuf_init);
 module_exit(ringbuf_exit);
+
+MODULE_LICENSE("GPL");
+MODULE_AUTHOR("Rajdeep Biswas <rajdeepbiswas3305@gmail.com>");
+MODULE_DESCRIPTION("Multi-channel circular ring buffer character device driver");
+MODULE_VERSION("2.2");
