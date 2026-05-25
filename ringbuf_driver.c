@@ -44,10 +44,32 @@ static bool debug_log;
 module_param(debug_log, bool, 0644);
 MODULE_PARM_DESC(debug_log, "Enable verbose debug logging");
 
+/**
+ * struct ringbuf_channel - one independent FIFO channel
+ * @id: channel index, equal to the minor number of the device node
+ * @buffer: kmalloc'd circular buffer of @capacity bytes
+ * @capacity: buffer size in bytes, always a power of two
+ * @mask: @capacity - 1, used for cheap wrap-around arithmetic
+ * @head: write index
+ * @tail: read index
+ * @count: bytes currently buffered, always 0..@capacity
+ * @total_written: lifetime bytes accepted from user space
+ * @total_read: lifetime bytes delivered to user space
+ * @dropped_bytes: bytes of write attempts refused for lack of space
+ * @dropped_msgs: number of write attempts refused for lack of space
+ * @watermark_percent: configured high-watermark threshold (1..99)
+ * @watermark_bytes: precomputed trigger threshold in bytes
+ * @high_watermark_hit: latched flag set while the channel is above it
+ * @lock: serialises the data path; sleepable because copy_*_user() may fault
+ * @read_queue: waiters for "data available"
+ * @write_queue: waiters for "space available"
+ * @device_node: device backing /dev/ringbufN and its sysfs attributes
+ */
 struct ringbuf_channel {
 	int id;
 	char *buffer;
 	size_t capacity;
+	size_t mask;
 	size_t head;
 	size_t tail;
 	size_t count;
@@ -55,8 +77,9 @@ struct ringbuf_channel {
 	unsigned long total_read;
 	unsigned long dropped_bytes;
 	int watermark_percent;
+	size_t watermark_bytes;
 	int high_watermark_hit;
-	struct mutex lock;
+	struct mutex lock; /* serialises the data path */
 	wait_queue_head_t read_queue;
 	wait_queue_head_t write_queue;
 	struct device *device_node;
