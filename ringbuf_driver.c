@@ -91,7 +91,57 @@ static struct class *g_class;
 static struct ringbuf_channel g_channels[NUM_CHANNELS];
 
 /* ========================================================================= */
-/* Sysfs Attributes Implementation                                           */
+/* Helpers                                                                   */
+/* ========================================================================= */
+
+static size_t ringbuf_space(struct ringbuf_channel *chan)
+{
+	return chan->capacity - chan->count;
+}
+
+/* Must be called with chan->lock held. */
+static void ringbuf_drop_data(struct ringbuf_channel *chan)
+{
+	chan->head = 0;
+	chan->tail = 0;
+	chan->count = 0;
+	chan->high_watermark_hit = 0;
+}
+
+/*
+ * Circular copy helpers. The transfer is performed in at most two contiguous
+ * chunks; callers hold chan->lock, and on -EFAULT no index or counter is
+ * advanced, so a failed copy never corrupts the ring state.
+ */
+static int ringbuf_copy_to_user(struct ringbuf_channel *chan, size_t pos,
+				char __user *dst, size_t len)
+{
+	size_t part1 = min(len, chan->capacity - pos);
+
+	if (copy_to_user(dst, chan->buffer + pos, part1))
+		return -EFAULT;
+	if (len > part1 && copy_to_user(dst + part1, chan->buffer, len - part1))
+		return -EFAULT;
+
+	return 0;
+}
+
+static int ringbuf_copy_from_user(struct ringbuf_channel *chan, size_t pos,
+				  const char __user *src, size_t len)
+{
+	size_t part1 = min(len, chan->capacity - pos);
+
+	if (copy_from_user(chan->buffer + pos, src, part1))
+		return -EFAULT;
+	if (len > part1 &&
+	    copy_from_user(chan->buffer, src + part1, len - part1))
+		return -EFAULT;
+
+	return 0;
+}
+
+/* ========================================================================= */
+/* Sysfs Attributes                                                          */
 /* ========================================================================= */
 
 static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
