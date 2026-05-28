@@ -567,22 +567,17 @@ static int __init ringbuf_init(void)
 		dev_t dev = MKDEV(MAJOR(g_dev_base), i);
 
 		chan->id = i;
-		chan->capacity =
-			(buffer_size > 0) ? buffer_size : DEFAULT_CAPACITY;
+		chan->capacity = buffer_size;
+		chan->mask = buffer_size - 1;
+		chan->watermark_percent = DEFAULT_WATERMARK_PERCENT;
+		chan->watermark_bytes =
+			((u64)buffer_size * DEFAULT_WATERMARK_PERCENT) / 100;
+
 		chan->buffer = kmalloc(chan->capacity, GFP_KERNEL);
 		if (!chan->buffer) {
 			ret = -ENOMEM;
 			goto err_channels;
 		}
-
-		chan->head = 0;
-		chan->tail = 0;
-		chan->count = 0;
-		chan->total_written = 0;
-		chan->total_read = 0;
-		chan->dropped_bytes = 0;
-		chan->watermark_percent = DEFAULT_WATERMARK_PERCENT;
-		chan->high_watermark_hit = 0;
 
 		mutex_init(&chan->lock);
 		init_waitqueue_head(&chan->read_queue);
