@@ -73,9 +73,10 @@ struct ringbuf_channel {
 	size_t head;
 	size_t tail;
 	size_t count;
-	unsigned long total_written;
-	unsigned long total_read;
-	unsigned long dropped_bytes;
+	u64 total_written;
+	u64 total_read;
+	u64 dropped_bytes;
+	u64 dropped_msgs;
 	int watermark_percent;
 	size_t watermark_bytes;
 	int high_watermark_hit;
@@ -144,12 +145,16 @@ static int ringbuf_copy_from_user(struct ringbuf_channel *chan, size_t pos,
 /* Sysfs Attributes                                                          */
 /* ========================================================================= */
 
+/*
+ * Read-only human-readable summary. sysfs prefers one value per file; this
+ * node is deliberately kept as a single debug/RAS snapshot, see docs/DESIGN.md.
+ */
 static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 			  char *buf)
 {
 	struct ringbuf_channel *chan = dev_get_drvdata(dev);
-	ssize_t ret;
-	size_t util_percent = 0;
+	size_t util = 0;
+	ssize_t len;
 
 	if (!chan)
 		return -ENODEV;
@@ -157,28 +162,33 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 	if (mutex_lock_interruptible(&chan->lock))
 		return -ERESTARTSYS;
 
-	if (chan->capacity > 0)
-		util_percent = (chan->count * 100) / chan->capacity;
+	if (chan->capacity)
+		util = (chan->count * 100) / chan->capacity;
 
-	ret = sysfs_emit(buf,
+	len = sysfs_emit(buf,
 			 "Channel ID:          %d\n"
 			 "Capacity:            %zu bytes\n"
-			 "Current Utilization: %zu bytes (%zu%%)\n"
-			 "Watermark Threshold: %d%%\n"
+			 "Utilization:         %zu bytes (%zu%%)\n"
+			 "Watermark:           %d%% (%zu bytes)\n"
 			 "Head Offset:         %zu\n"
 			 "Tail Offset:         %zu\n"
-			 "Total Written:       %lu bytes\n"
-			 "Total Read:          %lu bytes\n"
-			 "Dropped Bytes:       %lu bytes\n"
+			 "Total Written:       %llu bytes\n"
+			 "Total Read:          %llu bytes\n"
+			 "Dropped Messages:    %llu\n"
+			 "Dropped Bytes:       %llu\n"
 			 "High Watermark Hit:  %s\n",
-			 chan->id, chan->capacity, chan->count, util_percent,
-			 chan->watermark_percent, chan->head, chan->tail,
-			 chan->total_written, chan->total_read,
-			 chan->dropped_bytes,
+			 chan->id, chan->capacity, chan->count, util,
+			 chan->watermark_percent, chan->watermark_bytes,
+			 chan->head, chan->tail,
+			 (unsigned long long)chan->total_written,
+			 (unsigned long long)chan->total_read,
+			 (unsigned long long)chan->dropped_msgs,
+			 (unsigned long long)chan->dropped_bytes,
 			 chan->high_watermark_hit ? "YES" : "NO");
 
 	mutex_unlock(&chan->lock);
-	return ret;
+
+	return len;
 }
 static DEVICE_ATTR_RO(stats);
 
@@ -186,22 +196,26 @@ static ssize_t clear_store(struct device *dev, struct device_attribute *attr,
 			   const char *buf, size_t count)
 {
 	struct ringbuf_channel *chan = dev_get_drvdata(dev);
+	unsigned int val;
+	int ret;
 
 	if (!chan)
 		return -ENODEV;
 
+	ret = kstrtouint(buf, 10, &val);
+	if (ret)
+		return ret;
+	if (val != 1)
+		return -EINVAL;
+
 	if (mutex_lock_interruptible(&chan->lock))
 		return -ERESTARTSYS;
 
-	chan->head = 0;
-	chan->tail = 0;
-	chan->count = 0;
-	chan->high_watermark_hit = 0;
-
+	ringbuf_drop_data(chan);
 	mutex_unlock(&chan->lock);
 
 	wake_up_interruptible(&chan->write_queue);
-	pr_info("ringbuf%d: Buffer flushed via sysfs control\n", chan->id);
+	pr_info("ringbuf%d: buffer flushed through sysfs\n", chan->id);
 
 	return count;
 }
@@ -211,10 +225,18 @@ static ssize_t watermark_show(struct device *dev, struct device_attribute *attr,
 			      char *buf)
 {
 	struct ringbuf_channel *chan = dev_get_drvdata(dev);
+	int percent;
+
 	if (!chan)
 		return -ENODEV;
 
-	return sysfs_emit(buf, "%d\n", chan->watermark_percent);
+	if (mutex_lock_interruptible(&chan->lock))
+		return -ERESTARTSYS;
+
+	percent = chan->watermark_percent;
+	mutex_unlock(&chan->lock);
+
+	return sysfs_emit(buf, "%d\n", percent);
 }
 
 static ssize_t watermark_store(struct device *dev,
@@ -229,20 +251,21 @@ static ssize_t watermark_store(struct device *dev,
 		return -ENODEV;
 
 	ret = kstrtouint(buf, 10, &val);
-	if (ret < 0 || val < 1 || val > 99)
+	if (ret)
+		return ret;
+	if (val < 1 || val > 99)
 		return -EINVAL;
 
 	if (mutex_lock_interruptible(&chan->lock))
 		return -ERESTARTSYS;
 
-	chan->watermark_percent = (int)val;
-	chan->high_watermark_hit =
-		0; /* Reset alert flag when threshold is modified */
-
+	chan->watermark_percent = val;
+	chan->watermark_bytes = ((u64)chan->capacity * val) / 100;
+	chan->high_watermark_hit = 0;
 	mutex_unlock(&chan->lock);
 
-	pr_info("ringbuf%d: Watermark threshold updated to %u%%\n", chan->id,
-		val);
+	pr_info("ringbuf%d: watermark threshold set to %u%%\n", chan->id, val);
+
 	return count;
 }
 static DEVICE_ATTR_RW(watermark);
