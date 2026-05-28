@@ -519,17 +519,22 @@ static const struct file_operations ringbuf_fops = {
 
 static int __init ringbuf_init(void)
 {
-	int ret = 0;
-	int i = 0, j = 0;
+	int ret;
+	int i;
 
-	pr_info("ringbuf: Initializing multi-channel driver (%d channels, %d bytes each)\n",
+	if (buffer_size < MIN_CAPACITY || buffer_size > MAX_CAPACITY ||
+	    !is_power_of_2(buffer_size)) {
+		pr_err("ringbuf: buffer_size=%d must be a power of two between %d and %d\n",
+		       buffer_size, MIN_CAPACITY, MAX_CAPACITY);
+		return -EINVAL;
+	}
+
+	pr_info("ringbuf: initialising %d channels of %d bytes each\n",
 		NUM_CHANNELS, buffer_size);
 
-	/* Allocate dynamic major number with NUM_CHANNELS minors */
 	ret = alloc_chrdev_region(&g_dev_base, 0, NUM_CHANNELS, DRIVER_NAME);
-	if (ret < 0) {
-		pr_err("ringbuf: Failed to allocate char device region (err: %d)\n",
-		       ret);
+	if (ret) {
+		pr_err("ringbuf: alloc_chrdev_region failed: %d\n", ret);
 		return ret;
 	}
 
@@ -537,11 +542,15 @@ static int __init ringbuf_init(void)
 	g_cdev.owner = THIS_MODULE;
 
 	ret = cdev_add(&g_cdev, g_dev_base, NUM_CHANNELS);
-	if (ret < 0) {
-		pr_err("ringbuf: Failed to add cdev (err: %d)\n", ret);
-		goto err_unregister_chrdev;
+	if (ret) {
+		pr_err("ringbuf: cdev_add failed: %d\n", ret);
+		goto err_chrdev;
 	}
 
+	/*
+	 * class_create() lost its owner argument in v6.4. This compatibility
+	 * shim keeps the out-of-tree module buildable on older kernels.
+	 */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0)
 	g_class = class_create(CLASS_NAME);
 #else
@@ -549,25 +558,21 @@ static int __init ringbuf_init(void)
 #endif
 	if (IS_ERR(g_class)) {
 		ret = PTR_ERR(g_class);
-		pr_err("ringbuf: Failed to create sysfs class (err: %d)\n",
-		       ret);
-		goto err_cdev_del;
+		pr_err("ringbuf: class_create failed: %d\n", ret);
+		goto err_cdev;
 	}
 
-	/* Initialize each independent ring buffer channel */
 	for (i = 0; i < NUM_CHANNELS; i++) {
 		struct ringbuf_channel *chan = &g_channels[i];
-		dev_t dev_num = MKDEV(MAJOR(g_dev_base), i);
+		dev_t dev = MKDEV(MAJOR(g_dev_base), i);
 
 		chan->id = i;
 		chan->capacity =
 			(buffer_size > 0) ? buffer_size : DEFAULT_CAPACITY;
 		chan->buffer = kmalloc(chan->capacity, GFP_KERNEL);
 		if (!chan->buffer) {
-			pr_err("ringbuf%d: Failed to allocate %zu bytes for channel\n",
-			       i, chan->capacity);
 			ret = -ENOMEM;
-			goto err_cleanup_channels;
+			goto err_channels;
 		}
 
 		chan->head = 0;
@@ -583,56 +588,59 @@ static int __init ringbuf_init(void)
 		init_waitqueue_head(&chan->read_queue);
 		init_waitqueue_head(&chan->write_queue);
 
-		/* Create /dev/ringbufN node and register sysfs attributes */
 		chan->device_node =
-			device_create_with_groups(g_class, NULL, dev_num, chan,
+			device_create_with_groups(g_class, NULL, dev, chan,
 						  ringbuf_groups, "ringbuf%d",
 						  i);
-
 		if (IS_ERR(chan->device_node)) {
 			ret = PTR_ERR(chan->device_node);
-			pr_err("ringbuf%d: Failed to create device node (err: %d)\n",
-			       i, ret);
+			chan->device_node = NULL;
+			pr_err("ringbuf%d: device_create failed: %d\n", i, ret);
 			kfree(chan->buffer);
-			goto err_cleanup_channels;
+			chan->buffer = NULL;
+			goto err_channels;
 		}
 
-		pr_info("ringbuf%d: Ready at /dev/ringbuf%d [Major: %d, Minor: %d]\n",
-			i, i, MAJOR(dev_num), MINOR(dev_num));
+		pr_info("ringbuf%d: ready at /dev/ringbuf%d (major %d, minor %d)\n",
+			i, i, MAJOR(g_dev_base), i);
 	}
 
-	pr_info("ringbuf: Driver loaded successfully. Sysfs class registered at /sys/class/%s\n",
+	pr_info("ringbuf: driver loaded, sysfs class at /sys/class/%s\n",
 		CLASS_NAME);
+
 	return 0;
 
-err_cleanup_channels:
-	for (j = 0; j < i; j++) {
-		device_destroy(g_class, MKDEV(MAJOR(g_dev_base), j));
-		kfree(g_channels[j].buffer);
+err_channels:
+	for (i = 0; i < NUM_CHANNELS; i++) {
+		if (g_channels[i].device_node)
+			device_destroy(g_class, MKDEV(MAJOR(g_dev_base), i));
+		kfree(g_channels[i].buffer);
+		g_channels[i].buffer = NULL;
 	}
 	class_destroy(g_class);
-err_cdev_del:
+err_cdev:
 	cdev_del(&g_cdev);
-err_unregister_chrdev:
+err_chrdev:
 	unregister_chrdev_region(g_dev_base, NUM_CHANNELS);
+
 	return ret;
 }
 
 static void __exit ringbuf_exit(void)
 {
-	int i = 0;
-	pr_info("ringbuf: Unloading driver\n");
+	int i;
 
 	for (i = 0; i < NUM_CHANNELS; i++) {
 		device_destroy(g_class, MKDEV(MAJOR(g_dev_base), i));
 		kfree(g_channels[i].buffer);
+		g_channels[i].buffer = NULL;
 	}
 
 	class_destroy(g_class);
 	cdev_del(&g_cdev);
 	unregister_chrdev_region(g_dev_base, NUM_CHANNELS);
 
-	pr_info("ringbuf: Driver unloaded successfully\n");
+	pr_info("ringbuf: driver unloaded\n");
 }
 
 module_init(ringbuf_init);
