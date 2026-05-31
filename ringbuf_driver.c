@@ -335,64 +335,60 @@ static __poll_t ringbuf_poll(struct file *filp, poll_table *wait)
 	return mask;
 }
 
-static ssize_t ringbuf_read(struct file *filp, char __user *user_buf,
-			    size_t count, loff_t *f_pos)
+static ssize_t ringbuf_read(struct file *filp, char __user *ubuf, size_t count,
+			    loff_t *f_pos)
 {
 	struct ringbuf_channel *chan = filp->private_data;
-	size_t bytes_to_read = 0;
-	size_t part1 = 0, part2 = 0;
+	size_t bytes;
 
-	if (!user_buf || count == 0 || !chan)
-		return -EINVAL;
+	if (!chan)
+		return -ENODEV;
+	if (!count)
+		return 0;
 
 	if (filp->f_flags & O_NONBLOCK) {
 		if (mutex_lock_interruptible(&chan->lock))
 			return -ERESTARTSYS;
-		if (chan->count == 0) {
+		if (!chan->count) {
 			mutex_unlock(&chan->lock);
 			return -EAGAIN;
 		}
 	} else {
-		if (wait_event_interruptible(chan->read_queue, chan->count > 0))
-			return -ERESTARTSYS;
+		for (;;) {
+			if (wait_event_interruptible(chan->read_queue,
+						     READ_ONCE(chan->count) >
+							     0))
+				return -ERESTARTSYS;
 
-		if (mutex_lock_interruptible(&chan->lock))
-			return -ERESTARTSYS;
-	}
+			if (mutex_lock_interruptible(&chan->lock))
+				return -ERESTARTSYS;
 
-	bytes_to_read = min(count, chan->count);
+			/*
+			 * Re-check under the lock: another reader may have won
+			 * the race, and returning 0 here would look like EOF.
+			 */
+			if (chan->count)
+				break;
 
-	/* Read potentially wrapped buffer in up to two contiguous chunks */
-	if (chan->tail + bytes_to_read <= chan->capacity) {
-		if (copy_to_user(user_buf, chan->buffer + chan->tail,
-				 bytes_to_read)) {
 			mutex_unlock(&chan->lock);
-			return -EFAULT;
-		}
-	} else {
-		part1 = chan->capacity - chan->tail;
-		part2 = bytes_to_read - part1;
-
-		if (copy_to_user(user_buf, chan->buffer + chan->tail, part1)) {
-			mutex_unlock(&chan->lock);
-			return -EFAULT;
-		}
-		if (copy_to_user(user_buf + part1, chan->buffer, part2)) {
-			mutex_unlock(&chan->lock);
-			return -EFAULT;
 		}
 	}
 
-	chan->tail = (chan->tail + bytes_to_read) % chan->capacity;
-	chan->count -= bytes_to_read;
-	chan->total_read += bytes_to_read;
+	bytes = min(count, chan->count);
 
+	if (ringbuf_copy_to_user(chan, chan->tail, ubuf, bytes)) {
+		mutex_unlock(&chan->lock);
+		return -EFAULT;
+	}
+
+	chan->tail = (chan->tail + bytes) & chan->mask;
+	chan->count -= bytes;
+	chan->total_read += bytes;
 	mutex_unlock(&chan->lock);
 
-	/* Wake up waiting writers */
 	wake_up_interruptible(&chan->write_queue);
 
-	return bytes_to_read;
+	return bytes;
 }
 
 static ssize_t ringbuf_write(struct file *filp, const char __user *user_buf,
