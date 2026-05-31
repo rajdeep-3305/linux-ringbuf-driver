@@ -309,9 +309,15 @@ static int ringbuf_release(struct inode *inode, struct file *filp)
 	return 0;
 }
 
+/*
+ * Lock-free on purpose: chan->count is a single word and every state change
+ * is followed by a wake_up on the corresponding queue, so a spurious report
+ * is harmless and no wakeup can be lost.
+ */
 static __poll_t ringbuf_poll(struct file *filp, poll_table *wait)
 {
 	struct ringbuf_channel *chan = filp->private_data;
+	size_t buffered;
 	__poll_t mask = 0;
 
 	if (!chan)
@@ -320,16 +326,12 @@ static __poll_t ringbuf_poll(struct file *filp, poll_table *wait)
 	poll_wait(filp, &chan->read_queue, wait);
 	poll_wait(filp, &chan->write_queue, wait);
 
-	if (mutex_lock_interruptible(&chan->lock))
-		return EPOLLERR;
-
-	if (chan->count > 0)
+	buffered = READ_ONCE(chan->count);
+	if (buffered > 0)
 		mask |= EPOLLIN | EPOLLRDNORM;
-
-	if (chan->count < chan->capacity)
+	if (buffered < chan->capacity)
 		mask |= EPOLLOUT | EPOLLWRNORM;
 
-	mutex_unlock(&chan->lock);
 	return mask;
 }
 
