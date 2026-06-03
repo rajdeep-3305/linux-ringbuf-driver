@@ -469,30 +469,49 @@ static long ringbuf_ioctl(struct file *filp, unsigned int cmd,
 	if (!chan)
 		return -ENODEV;
 
-	if (_IOC_TYPE(cmd) != RINGBUF_MAGIC)
+	/* Reject unknown commands and malformed payloads before dispatching. */
+	if (_IOC_TYPE(cmd) != RINGBUF_MAGIC ||
+	    _IOC_NR(cmd) >= RINGBUF_IOCTL_MAX)
 		return -ENOTTY;
 
+	if (_IOC_NR(cmd) == _IOC_NR(RINGBUF_IOCTL_GET_STATUS)) {
+		if (_IOC_DIR(cmd) != _IOC_READ ||
+		    _IOC_SIZE(cmd) != sizeof(status))
+			return -ENOTTY;
+	} else if (_IOC_DIR(cmd) != _IOC_NONE || _IOC_SIZE(cmd) != 0) {
+		return -ENOTTY;
+	}
+
 	switch (cmd) {
-	case RINGBUF_IOCTL_RESET:
 	case RINGBUF_IOCTL_CLEAR:
+	case RINGBUF_IOCTL_RESET:
 		if (mutex_lock_interruptible(&chan->lock))
 			return -ERESTARTSYS;
 
-		chan->head = 0;
-		chan->tail = 0;
-		chan->count = 0;
-		chan->high_watermark_hit = 0;
-		mutex_unlock(&chan->lock);
+		ringbuf_drop_data(chan);
 
+		if (cmd == RINGBUF_IOCTL_RESET) {
+			chan->total_written = 0;
+			chan->total_read = 0;
+			chan->dropped_bytes = 0;
+			chan->dropped_msgs = 0;
+		}
+
+		mutex_unlock(&chan->lock);
 		wake_up_interruptible(&chan->write_queue);
-		pr_info("ringbuf%d: Channel reset via IOCTL\n", chan->id);
+
+		pr_info("ringbuf%d: channel %s through ioctl\n", chan->id,
+			cmd == RINGBUF_IOCTL_RESET ? "reset" : "cleared");
+
 		return 0;
 
 	case RINGBUF_IOCTL_GET_STATUS:
 		if (mutex_lock_interruptible(&chan->lock))
 			return -ERESTARTSYS;
 
+		memset(&status, 0, sizeof(status));
 		status.channel_id = chan->id;
+		status.watermark_percent = chan->watermark_percent;
 		status.capacity = chan->capacity;
 		status.count = chan->count;
 		status.head = chan->head;
@@ -500,8 +519,8 @@ static long ringbuf_ioctl(struct file *filp, unsigned int cmd,
 		status.total_written = chan->total_written;
 		status.total_read = chan->total_read;
 		status.dropped_bytes = chan->dropped_bytes;
+		status.dropped_msgs = chan->dropped_msgs;
 		status.high_watermark_hit = chan->high_watermark_hit;
-
 		mutex_unlock(&chan->lock);
 
 		if (copy_to_user((void __user *)arg, &status, sizeof(status)))
@@ -510,7 +529,7 @@ static long ringbuf_ioctl(struct file *filp, unsigned int cmd,
 		return 0;
 
 	default:
-		return -EINVAL;
+		return -ENOTTY;
 	}
 }
 
@@ -518,10 +537,11 @@ static const struct file_operations ringbuf_fops = {
 	.owner = THIS_MODULE,
 	.open = ringbuf_open,
 	.release = ringbuf_release,
-	.poll = ringbuf_poll,
 	.read = ringbuf_read,
 	.write = ringbuf_write,
+	.poll = ringbuf_poll,
 	.unlocked_ioctl = ringbuf_ioctl,
+	.compat_ioctl = ringbuf_ioctl,
 };
 
 /* ========================================================================= */
