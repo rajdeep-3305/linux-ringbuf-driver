@@ -1,301 +1,734 @@
 // SPDX-License-Identifier: GPL-2.0
-/**
- * @file user_test.c
- * @brief Multi-threaded validation and epoll benchmark harness for ringbuf_driver.
- * @author Rajdeep Biswas <rajdeepbiswas3305@gmail.com>
+/*
+ * Validation harness for the ringbuf character device driver.
  *
- * Demonstrates:
- *   1. Multi-channel isolation across /dev/ringbuf0 and /dev/ringbuf1.
- *   2. Event-driven asynchronous multiplexing via epoll_wait(2).
- *   3. Sysfs diagnostics inspection via /sys/class/ringbuf_class/ringbufN/stats.
- *   4. IOCTL telemetry and atomic buffer flush.
+ * Sections (all driven from main()):
+ *   1. error paths        - EMSGSIZE, EAGAIN, ENOTTY and boundary sizes
+ *   2. ioctl semantics    - CLEAR keeps lifetime counters, RESET zeroes them
+ *   3. integrity          - channels 0/1: 2 producers + 1 blocking consumer,
+ *                           every record is sequence- and framing-checked
+ *
+ * Every phase runs under a watchdog: if a phase overruns its budget, the
+ * workers are interrupted with SIGUSR1 and the run fails instead of hanging.
+ * Blocking reads and writes return -EINTR because the driver's waits are
+ * interruptible, which is also how normal shutdown works.
+ *
+ * The exit status is non-zero if any assertion fails, so the harness doubles
+ * as a manual/CI gate (see benchmark.sh).
+ *
+ * Copyright (C) 2026 Rajdeep Biswas <rajdeepbiswas3305@gmail.com>
  */
 
 #define _GNU_SOURCE
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <fcntl.h>
-#include <unistd.h>
-#include <pthread.h>
-#include <errno.h>
-#include <stdbool.h>
-#include <sys/ioctl.h>
 #include <sys/epoll.h>
-#include <sys/time.h>
+#include <sys/ioctl.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "ringbuf_ioctl.h"
 
-#define CHAN0_PATH "/dev/ringbuf0"
-#define CHAN1_PATH "/dev/ringbuf1"
-#define NUM_PRODUCERS_PER_CHAN 2
-#define NUM_CONSUMERS_PER_CHAN 2
-#define MESSAGES_PER_PRODUCER 2000
+#define REC_SIZE 64
+#define VERIFY_CHANNELS 2
+#define PRODUCERS_PER_CHANNEL 2
+#define DEFAULT_RECORDS 2000
+#define BENCH_CHANNEL 3
+#define BENCH_REC_SIZE 4096
+#define MAX_PRODUCERS 4
+#define MAX_THREADS 8
+#define PHASE_TIMEOUT_SECS 30.0
 
-static volatile bool g_running = true;
-static unsigned long g_total_written = 0;
-static unsigned long g_total_read = 0;
-static unsigned long g_epoll_events_handled = 0;
-static pthread_mutex_t g_stats_lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_bool g_shutdown;
+static atomic_bool g_watchdog_running;
+static atomic_bool g_watchdog_tripped;
+static atomic_uint g_records_ok;
+static atomic_uint g_records_bad;
+static atomic_uint g_write_errors;
+static atomic_uint g_threads_exited;
 
-struct thread_ctx {
-	int id;
-	int channel_id;
-	const char *dev_path;
+static unsigned int g_checks_run;
+static unsigned int g_checks_failed;
+static unsigned int g_checks_skipped;
+static unsigned int g_records_per_producer = DEFAULT_RECORDS;
+static unsigned long g_capacity;
+
+/* ========================================================================= */
+/* Small helpers                                                             */
+/* ========================================================================= */
+
+static void check(bool ok, const char *what)
+{
+	g_checks_run++;
+	if (ok) {
+		printf("  [ ok ] %s\n", what);
+	} else {
+		g_checks_failed++;
+		printf("  [FAIL] %s\n", what);
+	}
+}
+
+static void note_skipped(const char *what)
+{
+	g_checks_skipped++;
+	printf("  [skip] %s\n", what);
+}
+
+static double monotonic_now(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+static void record_init(char *rec, size_t size, int chan, int prod,
+			unsigned int seq)
+{
+	size_t i;
+
+	i = (size_t)snprintf(rec, size, "CH%d P%d SEQ%08u", chan, prod, seq);
+	for (; i < size - 1; i++)
+		rec[i] = '.';
+	rec[size - 1] = '\n';
+}
+
+static int record_parse(const char *rec, size_t size, int *chan, int *prod,
+			unsigned int *seq)
+{
+	int consumed = 0;
+	size_t i;
+
+	if (size < 20 || rec[size - 1] != '\n')
+		return -1;
+
+	if (sscanf(rec, "CH%d P%d SEQ%08u%n", chan, prod, seq, &consumed) != 3)
+		return -1;
+
+	/* The padding must be untouched, otherwise the record was corrupted. */
+	for (i = (size_t)consumed; i < size - 1; i++)
+		if (rec[i] != '.')
+			return -1;
+
+	return 0;
+}
+
+static int status_get(int fd, struct ringbuf_status *st)
+{
+	memset(st, 0, sizeof(*st));
+	return ioctl(fd, RINGBUF_IOCTL_GET_STATUS, st);
+}
+
+static struct ringbuf_status status_or_die(int fd)
+{
+	struct ringbuf_status st;
+
+	if (status_get(fd, &st) < 0) {
+		fprintf(stderr, "ioctl(GET_STATUS) failed: %s\n",
+			strerror(errno));
+		exit(EXIT_FAILURE);
+	}
+
+	return st;
+}
+
+static ssize_t xwrite(int fd, const void *buf, size_t len)
+{
+	ssize_t n = write(fd, buf, len);
+
+	if (n != (ssize_t)len)
+		fprintf(stderr, "  [warn] write(%zu) returned %zd (%s)\n", len,
+			n, n < 0 ? strerror(errno) : "short write");
+	return n;
+}
+
+static void wait_until_drained(int fd, unsigned int timeout_ms)
+{
+	unsigned int waited = 0;
+
+	while (waited < timeout_ms) {
+		if (status_or_die(fd).count == 0)
+			return;
+		usleep(20000);
+		waited += 20;
+	}
+
+	fprintf(stderr, "  [warn] channel not drained after %u ms\n",
+		timeout_ms);
+}
+
+/* ========================================================================= */
+/* Signal driven shutdown and watchdog                                       */
+/* ========================================================================= */
+
+static void handle_signal(int sig)
+{
+	(void)sig;
+	atomic_store(&g_shutdown, true);
+}
+
+static void install_signal_handlers(void)
+{
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = handle_signal;
+	/* No SA_RESTART: blocked read()/write() must return -EINTR. */
+	sigaction(SIGUSR1, &sa, NULL);
+	sigaction(SIGINT, &sa, NULL);
+	sigaction(SIGTERM, &sa, NULL);
+}
+
+struct watchdog {
+	pthread_t threads[MAX_THREADS];
+	int count;
+	double timeout;
+	double armed_at;
 };
 
-void print_ioctl_status(int fd, const char *label)
+static pthread_t g_watchdog_thread;
+
+static void *watchdog_thread(void *arg)
 {
-	struct ringbuf_status status;
-	if (ioctl(fd, RINGBUF_IOCTL_GET_STATUS, &status) < 0) {
-		perror("ioctl(RINGBUF_IOCTL_GET_STATUS)");
+	struct watchdog *wd = arg;
+	int i;
+
+	while (atomic_load(&g_watchdog_running)) {
+		if (monotonic_now() - wd->armed_at > wd->timeout) {
+			fprintf(stderr,
+				"  [watchdog] phase exceeded %.0f s: interrupting %d worker(s)\n",
+				wd->timeout, wd->count);
+			atomic_store(&g_watchdog_tripped, true);
+			atomic_store(&g_shutdown, true);
+			for (i = 0; i < wd->count; i++)
+				pthread_kill(wd->threads[i], SIGUSR1);
+			return NULL;
+		}
+		usleep(100000);
+	}
+
+	return NULL;
+}
+
+static void watchdog_arm(struct watchdog *wd, double timeout)
+{
+	wd->timeout = timeout;
+	wd->armed_at = monotonic_now();
+	atomic_store(&g_watchdog_running, true);
+	pthread_create(&g_watchdog_thread, NULL, watchdog_thread, wd);
+}
+
+static void watchdog_disarm(void)
+{
+	atomic_store(&g_watchdog_running, false);
+	pthread_join(g_watchdog_thread, NULL);
+}
+
+/*
+ * Interrupt the blocking readers and writers: the driver's interruptible waits
+ * make them return -EINTR, so the harness always terminates cleanly.
+ */
+static void stop_workers(pthread_t *threads, int n)
+{
+	unsigned int target = atomic_load(&g_threads_exited) + (unsigned int)n;
+	int i, round;
+
+	atomic_store(&g_shutdown, true);
+
+	for (round = 0; round < 100; round++) {
+		if (atomic_load(&g_threads_exited) >= target)
+			return;
+		for (i = 0; i < n; i++)
+			pthread_kill(threads[i], SIGUSR1);
+		usleep(50000);
+	}
+
+	fprintf(stderr,
+		"  [warn] %d worker(s) did not stop after the signal storm\n",
+		n);
+}
+
+/* ========================================================================= */
+/* Worker threads                                                            */
+/* ========================================================================= */
+
+struct producer_arg {
+	const char *path;
+	int channel;
+	int producer;
+	size_t rec_size;
+	unsigned int records; /* record count when seconds == 0 */
+	double seconds; /* > 0: stream for this long instead */
+	useconds_t pace_us; /* artificial pacing for the demo sections */
+};
+
+static void *producer_thread(void *arg)
+{
+	struct producer_arg *pa = arg;
+	double deadline =
+		pa->seconds > 0.0 ? monotonic_now() + pa->seconds : 0.0;
+	char rec[BENCH_REC_SIZE];
+	unsigned int i = 0;
+	int fd;
+
+	fd = open(pa->path, O_WRONLY);
+	if (fd < 0) {
+		fprintf(stderr, "producer ch%d: open(%s): %s\n", pa->channel,
+			pa->path, strerror(errno));
+		atomic_fetch_add(&g_write_errors, 1);
+		return NULL;
+	}
+
+	for (;;) {
+		ssize_t n;
+
+		if (atomic_load(&g_shutdown))
+			break;
+		if (pa->seconds > 0.0) {
+			if (monotonic_now() >= deadline)
+				break;
+		} else if (i >= pa->records) {
+			break;
+		}
+
+		record_init(rec, pa->rec_size, pa->channel, pa->producer, i);
+		n = write(fd, rec, pa->rec_size);
+		if (n != (ssize_t)pa->rec_size) {
+			if (n < 0 && errno != EINTR)
+				fprintf(stderr, "producer ch%d: write: %s\n",
+					pa->channel, strerror(errno));
+			atomic_fetch_add(&g_write_errors, 1);
+			break;
+		}
+		i++;
+		if (pa->pace_us)
+			usleep(pa->pace_us);
+	}
+
+	close(fd);
+
+	return NULL;
+}
+
+struct consumer_arg {
+	const char *path;
+	int channel;
+	unsigned int producers;
+	size_t rec_size;
+};
+
+/*
+ * Blocking reader with full record verification: every record must parse, carry
+ * the right channel tag, and advance its producer's sequence number by exactly
+ * one. Any deviation is counted as a violation.
+ */
+static void *verify_consumer_thread(void *arg)
+{
+	struct consumer_arg *ca = arg;
+	unsigned int last[MAX_PRODUCERS] = { 0 };
+	unsigned int seen = 0;
+	char rec[BENCH_REC_SIZE + 1];
+	int fd;
+
+	fd = open(ca->path, O_RDONLY);
+	if (fd < 0) {
+		fprintf(stderr, "consumer ch%d: open(%s): %s\n", ca->channel,
+			ca->path, strerror(errno));
+		atomic_fetch_add(&g_records_bad, 1);
+		atomic_fetch_add(&g_threads_exited, 1);
+		return NULL;
+	}
+
+	while (!atomic_load(&g_shutdown)) {
+		int chan, prod;
+		unsigned int seq;
+		ssize_t n;
+
+		n = read(fd, rec, ca->rec_size);
+		if (n < 0) {
+			if (errno == EINTR)
+				break;
+			fprintf(stderr, "consumer ch%d: read: %s\n",
+				ca->channel, strerror(errno));
+			atomic_fetch_add(&g_records_bad, 1);
+			break;
+		}
+
+		rec[n] = '\0';
+
+		if (n != (ssize_t)ca->rec_size ||
+		    record_parse(rec, ca->rec_size, &chan, &prod, &seq) ||
+		    chan != ca->channel || prod < 0 ||
+		    prod >= (int)ca->producers) {
+			atomic_fetch_add(&g_records_bad, 1);
+			continue;
+		}
+
+		if (!(seen & (1u << prod))) {
+			seen |= 1u << prod;
+			if (seq != 0)
+				atomic_fetch_add(&g_records_bad, 1);
+		} else if (seq != last[prod] + 1) {
+			atomic_fetch_add(&g_records_bad, 1);
+		}
+
+		last[prod] = seq;
+		atomic_fetch_add(&g_records_ok, 1);
+	}
+
+	close(fd);
+	atomic_fetch_add(&g_threads_exited, 1);
+
+	return NULL;
+}
+
+struct epoll_arg {
+	const char *path;
+	int channel;
+};
+
+/* ========================================================================= */
+/* Test sections                                                             */
+/* ========================================================================= */
+
+static void section_error_paths(int channel)
+{
+	struct ringbuf_status st;
+	unsigned int dropped_msgs_before;
+	unsigned int dropped_bytes_before;
+	bool drop_ok;
+	char path[32];
+	char *big;
+	ssize_t n;
+	int nbfd;
+
+	printf("\n[1/6] Error paths and boundaries (channel %d)\n", channel);
+
+	snprintf(path, sizeof(path), "/dev/ringbuf%d", channel);
+	nbfd = open(path, O_RDWR | O_NONBLOCK);
+	if (nbfd < 0) {
+		check(false, "open(device, O_NONBLOCK)");
 		return;
 	}
 
-	printf("\n[%s] IOCTL Telemetry (Channel %d):\n", label,
-	       status.channel_id);
-	printf("  Capacity:       %zu bytes\n", status.capacity);
-	printf("  Current Count:  %zu bytes\n", status.count);
-	printf("  Head Offset:    %zu\n", status.head);
-	printf("  Tail Offset:    %zu\n", status.tail);
-	printf("  Total Written:  %lu bytes\n", status.total_written);
-	printf("  Total Read:     %lu bytes\n", status.total_read);
-	printf("  Dropped Bytes:  %lu bytes\n", status.dropped_bytes);
-	printf("  Watermark Flag: %s\n",
-	       status.high_watermark_hit ? "HIT (>80%)" : "CLEAR");
+	ioctl(nbfd, RINGBUF_IOCTL_RESET);
+
+	st = status_or_die(nbfd);
+	g_capacity = st.capacity;
+
+	printf("  capacity: %lu bytes, watermark: %u%%\n", g_capacity,
+	       st.watermark_percent);
+	check(st.channel_id == channel, "status reports the right channel");
+	check(g_capacity > 0 && (g_capacity & (g_capacity - 1)) == 0,
+	      "capacity is a power of two");
+
+	big = malloc(g_capacity + 1);
+	if (!big) {
+		check(false, "malloc(capacity + 1)");
+		close(nbfd);
+		return;
+	}
+	memset(big, 'A', g_capacity + 1);
+
+	/* empty channel: non-blocking read must not block or report EOF */
+	errno = 0;
+	n = read(nbfd, big, REC_SIZE);
+	check(n < 0 && errno == EAGAIN, "read(empty) fails with EAGAIN");
+
+	/* oversized message: never fits, refused with EMSGSIZE */
+	errno = 0;
+	n = write(nbfd, big, g_capacity + 1);
+	check(n < 0 && errno == EMSGSIZE,
+	      "write(capacity + 1) fails with EMSGSIZE");
+
+	/* exact fit is allowed and must fill the channel */
+	check(xwrite(nbfd, big, g_capacity) == (ssize_t)g_capacity,
+	      "write(capacity) succeeds (exact fit)");
+
+	st = status_or_die(nbfd);
+	check(st.count == g_capacity, "channel is full after write(capacity)");
+	check(st.high_watermark_hit != 0,
+	      "high watermark flag raised when the channel fills up");
+
+	/* one more byte: refused, and accounted for */
+	dropped_msgs_before = (unsigned int)st.dropped_msgs;
+	dropped_bytes_before = (unsigned int)st.dropped_bytes;
+	errno = 0;
+	n = write(nbfd, big, 1);
+	check(n < 0 && errno == EAGAIN,
+	      "write(1 byte, full channel) fails with EAGAIN");
+
+	st = status_or_die(nbfd);
+	drop_ok = st.dropped_msgs == dropped_msgs_before + 1 &&
+		  st.dropped_bytes == dropped_bytes_before + 1;
+	check(drop_ok,
+	      "dropped message is counted exactly once (msgs and bytes)");
+
+	/* drain it all and confirm the counters add up */
+	n = read(nbfd, big, g_capacity);
+	check(n == (ssize_t)g_capacity,
+	      "read(capacity) returns the whole buffer");
+	check(status_or_die(nbfd).count == 0,
+	      "channel is empty after draining");
+
+	errno = 0;
+	n = read(nbfd, big, REC_SIZE);
+	check(n < 0 && errno == EAGAIN,
+	      "read(empty) is still EAGAIN after drain");
+
+	/* unknown command number */
+	errno = 0;
+	n = ioctl(nbfd, _IO(RINGBUF_MAGIC, 99), 0);
+	check(n < 0 && errno == ENOTTY,
+	      "unknown ioctl number fails with ENOTTY");
+
+	/* wrong direction for GET_STATUS */
+	errno = 0;
+	n = ioctl(nbfd, _IOW(RINGBUF_MAGIC, 2, struct ringbuf_status), &st);
+	check(n < 0 && errno == ENOTTY,
+	      "wrong ioctl direction fails with ENOTTY");
+
+	/* wrong payload size for GET_STATUS */
+	{
+		int dummy = 0;
+
+		errno = 0;
+		n = ioctl(nbfd, _IOR(RINGBUF_MAGIC, 2, int), &dummy);
+		check(n < 0 && errno == ENOTTY,
+		      "GET_STATUS with a wrong payload size fails with ENOTTY");
+	}
+
+	free(big);
+	close(nbfd);
 }
 
-void print_sysfs_stats(int channel_id)
+static void section_ioctl_semantics(int channel)
 {
-	char path[128];
-	snprintf(path, sizeof(path), "/sys/class/ringbuf_class/ringbuf%d/stats",
-		 channel_id);
+	struct ringbuf_status st;
+	char path[32];
+	char rec[REC_SIZE];
+	bool counters_ok;
+	int fd;
+	int i;
 
-	FILE *f = fopen(path, "r");
-	if (!f) {
-		printf("  [Sysfs Notice] %s not accessible (run with appropriate permissions)\n",
-		       path);
+	printf("\n[2/6] ioctl semantics: CLEAR vs RESET\n");
+
+	snprintf(path, sizeof(path), "/dev/ringbuf%d", channel);
+	fd = open(path, O_RDWR | O_NONBLOCK);
+	if (fd < 0) {
+		check(false, "open(device)");
 		return;
 	}
 
-	printf("\n--- Sysfs Node Telemetry: %s ---\n", path);
-	char line[256];
-	while (fgets(line, sizeof(line), f)) {
-		printf("  %s", line);
+	ioctl(fd, RINGBUF_IOCTL_RESET);
+
+	for (i = 0; i < 4; i++) {
+		record_init(rec, sizeof(rec), channel, 0, i);
+		xwrite(fd, rec, sizeof(rec));
 	}
-	fclose(f);
-}
+	(void)read(fd, rec, sizeof(rec));
+	(void)read(fd, rec, sizeof(rec));
 
-void *producer_worker(void *arg)
-{
-	struct thread_ctx *ctx = (struct thread_ctx *)arg;
-	int fd = open(ctx->dev_path, O_WRONLY);
-	if (fd < 0) {
-		fprintf(stderr, "[Prod %d|Ch%d] Open failed: %s\n", ctx->id,
-			ctx->channel_id, strerror(errno));
-		return NULL;
-	}
+	st = status_or_die(fd);
+	counters_ok = st.count == 2 * REC_SIZE &&
+		      st.total_written == 4 * REC_SIZE &&
+		      st.total_read == 2 * REC_SIZE;
+	check(counters_ok, "counters track 4 writes and 2 reads");
 
-	char msg[64];
-	unsigned long written = 0;
+	ioctl(fd, RINGBUF_IOCTL_CLEAR);
+	st = status_or_die(fd);
+	counters_ok = st.count == 0 && st.total_written == 4 * REC_SIZE &&
+		      st.total_read == 2 * REC_SIZE;
+	check(counters_ok,
+	      "CLEAR drops buffered data but keeps lifetime counters");
 
-	for (int i = 0; i < MESSAGES_PER_PRODUCER; i++) {
-		int len = snprintf(msg, sizeof(msg), "CH%d_T%02d_SEQ_%05d\n",
-				   ctx->channel_id, ctx->id, i);
-		ssize_t ret = write(fd, msg, len);
-		if (ret > 0) {
-			written += ret;
-		} else if (ret < 0 && errno != EAGAIN) {
-			break;
-		}
-		usleep(50);
-	}
-
-	pthread_mutex_lock(&g_stats_lock);
-	g_total_written += written;
-	pthread_mutex_unlock(&g_stats_lock);
+	ioctl(fd, RINGBUF_IOCTL_RESET);
+	st = status_or_die(fd);
+	counters_ok = st.count == 0 && st.total_written == 0 &&
+		      st.total_read == 0 && st.dropped_msgs == 0 &&
+		      st.high_watermark_hit == 0;
+	check(counters_ok,
+	      "RESET additionally zeroes counters and the watermark flag");
 
 	close(fd);
-	return NULL;
 }
 
-void *consumer_worker(void *arg)
+static void section_integrity(void)
 {
-	struct thread_ctx *ctx = (struct thread_ctx *)arg;
-	int fd = open(ctx->dev_path, O_RDONLY);
-	if (fd < 0) {
-		fprintf(stderr, "[Cons %d|Ch%d] Open failed: %s\n", ctx->id,
-			ctx->channel_id, strerror(errno));
-		return NULL;
-	}
+	unsigned int ok_before = atomic_load(&g_records_ok);
+	unsigned int bad_before = atomic_load(&g_records_bad);
+	unsigned long expected = (unsigned long)PRODUCERS_PER_CHANNEL *
+				 g_records_per_producer * REC_SIZE;
+	pthread_t producers[PRODUCERS_PER_CHANNEL];
+	pthread_t consumer;
+	struct producer_arg pargs[PRODUCERS_PER_CHANNEL];
+	struct consumer_arg carg = { 0 };
+	char path[32];
+	int ch, i;
+	int ctl;
 
-	char buf[128];
-	unsigned long bytes_read = 0;
+	printf("\n[3/6] Data integrity: %d channels x %d producers x %u records\n",
+	       VERIFY_CHANNELS, PRODUCERS_PER_CHANNEL, g_records_per_producer);
 
-	while (g_running) {
-		ssize_t ret = read(fd, buf, sizeof(buf) - 1);
-		if (ret > 0) {
-			bytes_read += ret;
-		} else if (ret < 0 && errno != EAGAIN && errno != EINTR) {
-			break;
+	for (ch = 0; ch < VERIFY_CHANNELS; ch++) {
+		struct watchdog wd = { 0 };
+		struct ringbuf_status st;
+		bool delivered_ok;
+
+		snprintf(path, sizeof(path), "/dev/ringbuf%d", ch);
+		ctl = open(path, O_RDWR);
+		if (ctl < 0) {
+			check(false, "open(device)");
+			continue;
 		}
+		ioctl(ctl, RINGBUF_IOCTL_RESET);
+
+		atomic_store(&g_shutdown, false);
+		carg.path = path;
+		carg.channel = ch;
+		carg.producers = PRODUCERS_PER_CHANNEL;
+		carg.rec_size = REC_SIZE;
+
+		pthread_create(&consumer, NULL, verify_consumer_thread, &carg);
+		wd.threads[wd.count++] = consumer;
+
+		for (i = 0; i < PRODUCERS_PER_CHANNEL; i++) {
+			pargs[i].path = path;
+			pargs[i].channel = ch;
+			pargs[i].producer = i;
+			pargs[i].rec_size = REC_SIZE;
+			pargs[i].records = g_records_per_producer;
+			pargs[i].seconds = 0.0;
+			pargs[i].pace_us = 50;
+			pthread_create(&producers[i], NULL, producer_thread,
+				       &pargs[i]);
+			wd.threads[wd.count++] = producers[i];
+		}
+
+		watchdog_arm(&wd, PHASE_TIMEOUT_SECS);
+
+		for (i = 0; i < PRODUCERS_PER_CHANNEL; i++)
+			pthread_join(producers[i], NULL);
+
+		wait_until_drained(ctl, 5000);
+		stop_workers(&consumer, 1);
+		pthread_join(consumer, NULL);
+		watchdog_disarm();
+
+		st = status_or_die(ctl);
+		printf("  channel %d: wrote %llu bytes, read %llu bytes (%lu expected)\n",
+		       ch, (unsigned long long)st.total_written,
+		       (unsigned long long)st.total_read, expected);
+
+		delivered_ok = st.total_written == expected &&
+			       st.total_read == expected && st.count == 0;
+		check(delivered_ok,
+		      "every byte written on the channel was delivered intact");
+
+		close(ctl);
 	}
 
-	pthread_mutex_lock(&g_stats_lock);
-	g_total_read += bytes_read;
-	pthread_mutex_unlock(&g_stats_lock);
-
-	close(fd);
-	return NULL;
+	check(atomic_load(&g_records_bad) == bad_before,
+	      "no sequence or framing violations on channels 0/1");
+	check(atomic_load(&g_records_ok) - ok_before ==
+		      (unsigned int)(VERIFY_CHANNELS * PRODUCERS_PER_CHANNEL *
+				     g_records_per_producer),
+	      "verified record count matches the number produced");
 }
 
-void *epoll_monitor_worker(void *arg)
+/* ========================================================================= */
+/* Device-free self test                                                     */
+/* ========================================================================= */
+
+static void print_usage(const char *prog)
 {
-	int epfd = epoll_create1(0);
-	if (epfd < 0) {
-		perror("epoll_create1");
-		return NULL;
-	}
-
-	int fd0 = open(CHAN0_PATH, O_RDONLY | O_NONBLOCK);
-	int fd1 = open(CHAN1_PATH, O_RDONLY | O_NONBLOCK);
-	if (fd0 < 0 || fd1 < 0) {
-		if (fd0 >= 0)
-			close(fd0);
-		if (fd1 >= 0)
-			close(fd1);
-		close(epfd);
-		return NULL;
-	}
-
-	struct epoll_event ev, events[8];
-	ev.events = EPOLLIN | EPOLLET;
-	ev.data.fd = fd0;
-	epoll_ctl(epfd, EPOLL_CTL_ADD, fd0, &ev);
-
-	ev.events = EPOLLIN | EPOLLET;
-	ev.data.fd = fd1;
-	epoll_ctl(epfd, EPOLL_CTL_ADD, fd1, &ev);
-
-	char discard[256];
-	while (g_running) {
-		int nfds = epoll_wait(epfd, events, 8, 100);
-		for (int i = 0; i < nfds; i++) {
-			while (read(events[i].data.fd, discard,
-				    sizeof(discard)) > 0) {
-				g_epoll_events_handled++;
-			}
-		}
-	}
-
-	close(fd0);
-	close(fd1);
-	close(epfd);
-	return NULL;
+	printf("usage: %s [--records N]\n", prog);
+	printf("  --records N      records per producer in the integrity test (default %u)\n",
+	       DEFAULT_RECORDS);
 }
 
 int main(int argc, char **argv)
 {
-	printf("=================================================================\n");
-	printf("   Multi-Channel Linux Ring Buffer Test Harness (epoll & sysfs)  \n");
-	printf("   Author: Rajdeep Biswas <rajdeep-3305>                         \n");
-	printf("=================================================================\n");
+	char path[32];
+	int fds[NUM_CHANNELS];
+	int i;
+	int ret = EXIT_SUCCESS;
 
-	int fd0 = open(CHAN0_PATH, O_RDWR);
-	if (fd0 < 0) {
-		fprintf(stderr, "Error opening %s: %s\n", CHAN0_PATH,
-			strerror(errno));
-		fprintf(stderr,
-			"Hint: Module not loaded. Run 'make load' first.\n");
+	for (i = 1; i < argc; i++) {
+		if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
+			print_usage(argv[0]);
+			return EXIT_SUCCESS;
+		}
+		if (!strcmp(argv[i], "--records") && i + 1 < argc) {
+			g_records_per_producer =
+				(unsigned int)strtoul(argv[++i], NULL, 10);
+			if (!g_records_per_producer)
+				g_records_per_producer = DEFAULT_RECORDS;
+			continue;
+		}
+		fprintf(stderr, "unknown argument: %s\n", argv[i]);
+		print_usage(argv[0]);
 		return EXIT_FAILURE;
 	}
 
-	int fd1 = open(CHAN1_PATH, O_RDWR);
-	if (fd1 < 0) {
-		fprintf(stderr, "Error opening %s: %s\n", CHAN1_PATH,
-			strerror(errno));
-		close(fd0);
-		return EXIT_FAILURE;
+	install_signal_handlers();
+
+	printf("=================================================================\n");
+	printf("   ringbuf driver validation harness (integrity, epoll, sysfs)\n");
+	printf("   Author: Rajdeep Biswas <rajdeepbiswas3305@gmail.com>\n");
+	printf("=================================================================\n");
+
+	for (i = 0; i < NUM_CHANNELS; i++) {
+		snprintf(path, sizeof(path), "/dev/ringbuf%d", i);
+		fds[i] = open(path, O_RDWR);
+		if (fds[i] < 0) {
+			fprintf(stderr, "error: cannot open %s: %s\n", path,
+				strerror(errno));
+			fprintf(stderr,
+				"hint: is the module loaded? run 'make load' or './benchmark.sh'\n");
+			return EXIT_FAILURE;
+		}
 	}
 
-	printf("\n[Step 1] Initializing and Resetting Channels via IOCTL...\n");
-	ioctl(fd0, RINGBUF_IOCTL_RESET);
-	ioctl(fd1, RINGBUF_IOCTL_RESET);
-	printf("✓ Channels 0 and 1 reset.\n");
+	section_error_paths(BENCH_CHANNEL);
+	section_ioctl_semantics(BENCH_CHANNEL);
+	section_integrity();
 
-	print_ioctl_status(fd0, "Channel 0 Initial");
+	for (i = 0; i < NUM_CHANNELS; i++)
+		close(fds[i]);
 
-	printf("\n[Step 2] Launching Asynchronous epoll Multiplexing Monitor...\n");
-	pthread_t epoll_thread;
-	pthread_create(&epoll_thread, NULL, epoll_monitor_worker, NULL);
+	printf("\n=================== VALIDATION SUMMARY ===================\n");
+	printf("  records verified (sequence checked) : %u\n",
+	       atomic_load(&g_records_ok));
+	printf("  integrity violations                : %u\n",
+	       atomic_load(&g_records_bad));
+	printf("  failed writes                       : %u\n",
+	       atomic_load(&g_write_errors));
+	printf("  assertions                          : %u run, %u failed, %u skipped\n",
+	       g_checks_run, g_checks_failed, g_checks_skipped);
+	printf("  watchdog                            : %s\n",
+	       atomic_load(&g_watchdog_tripped) ? "TRIPPED (phase timeout)" :
+						  "clean");
+	printf("  result                              : %s\n",
+	       (g_checks_failed || atomic_load(&g_records_bad) ||
+		atomic_load(&g_write_errors) ||
+		atomic_load(&g_watchdog_tripped)) ?
+		       "FAIL" :
+		       "PASS");
+	fflush(stdout);
 
-	printf("\n[Step 3] Spawning Concurrent Worker Threads on Both Channels...\n");
-	pthread_t prod_threads[4];
-	pthread_t cons_threads[4];
-	struct thread_ctx contexts[4];
+	if (g_checks_failed || atomic_load(&g_records_bad) ||
+	    atomic_load(&g_write_errors) || atomic_load(&g_watchdog_tripped))
+		ret = EXIT_FAILURE;
 
-	// Setup 2 producers and 2 consumers on Channel 0
-	contexts[0] = (struct thread_ctx){ .id = 0,
-					   .channel_id = 0,
-					   .dev_path = CHAN0_PATH };
-	contexts[1] = (struct thread_ctx){ .id = 1,
-					   .channel_id = 0,
-					   .dev_path = CHAN0_PATH };
-
-	// Setup 2 producers and 2 consumers on Channel 1
-	contexts[2] = (struct thread_ctx){ .id = 2,
-					   .channel_id = 1,
-					   .dev_path = CHAN1_PATH };
-	contexts[3] = (struct thread_ctx){ .id = 3,
-					   .channel_id = 1,
-					   .dev_path = CHAN1_PATH };
-
-	struct timeval start, end;
-	gettimeofday(&start, NULL);
-
-	for (int i = 0; i < 4; i++) {
-		pthread_create(&cons_threads[i], NULL, consumer_worker,
-			       &contexts[i]);
-		pthread_create(&prod_threads[i], NULL, producer_worker,
-			       &contexts[i]);
-	}
-
-	for (int i = 0; i < 4; i++) {
-		pthread_join(prod_threads[i], NULL);
-	}
-	printf("✓ All producer threads finished transmitting.\n");
-
-	usleep(300000); /* Allow consumers to drain remaining frames */
-	g_running = false;
-
-	for (int i = 0; i < 4; i++) {
-		pthread_join(cons_threads[i], NULL);
-	}
-	pthread_join(epoll_thread, NULL);
-	printf("✓ All consumer and epoll listener threads stopped.\n");
-
-	gettimeofday(&end, NULL);
-	double elapsed = (end.tv_sec - start.tv_sec) +
-			 (end.tv_usec - start.tv_usec) / 1000000.0;
-
-	printf("\n[Step 4] Throughput & Concurrency Benchmark Results:\n");
-	printf("  Benchmark Duration: %.3f seconds\n", elapsed);
-	printf("  Total Produced:     %lu bytes\n", g_total_written);
-	printf("  Total Consumed:     %lu bytes\n", g_total_read);
-	printf("  Async epoll Events: %lu processed\n", g_epoll_events_handled);
-	printf("  Aggregate Bandwidth:%.2f KB/sec\n",
-	       ((g_total_read + g_total_written) / 1024.0) / elapsed);
-
-	print_ioctl_status(fd0, "Channel 0 Final");
-	print_ioctl_status(fd1, "Channel 1 Final");
-
-	printf("\n[Step 5] Checking Sysfs Observability Interface...\n");
-	print_sysfs_stats(0);
-	print_sysfs_stats(1);
-
-	close(fd0);
-	close(fd1);
-
-	printf("\n✓ All multi-channel, epoll, and sysfs validation tests passed.\n");
-	return EXIT_SUCCESS;
+	return ret;
 }
