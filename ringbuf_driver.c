@@ -391,83 +391,73 @@ static ssize_t ringbuf_read(struct file *filp, char __user *ubuf, size_t count,
 	return bytes;
 }
 
-static ssize_t ringbuf_write(struct file *filp, const char __user *user_buf,
+/*
+ * Writes are message-atomic: a write either copies all of count, or it fails
+ * with -EMSGSIZE (never fits) or -EAGAIN / blocking wait (no room right now).
+ * User space therefore never has to reassemble partial records, and as reads
+ * only ever consume complete records, a read of exactly one record size always
+ * returns one whole record.
+ */
+static ssize_t ringbuf_write(struct file *filp, const char __user *ubuf,
 			     size_t count, loff_t *f_pos)
 {
 	struct ringbuf_channel *chan = filp->private_data;
-	size_t available_space = 0;
-	size_t bytes_to_write = 0;
-	size_t part1 = 0, part2 = 0;
 
-	if (!user_buf || count == 0 || !chan)
-		return -EINVAL;
+	if (!chan)
+		return -ENODEV;
+	if (!count)
+		return 0;
+	if (count > chan->capacity)
+		return -EMSGSIZE;
 
 	if (filp->f_flags & O_NONBLOCK) {
 		if (mutex_lock_interruptible(&chan->lock))
 			return -ERESTARTSYS;
 
-		available_space = chan->capacity - chan->count;
-		if (available_space == 0) {
+		if (ringbuf_space(chan) < count) {
+			chan->dropped_msgs++;
 			chan->dropped_bytes += count;
 			mutex_unlock(&chan->lock);
 			return -EAGAIN;
 		}
 	} else {
-		if (wait_event_interruptible(chan->write_queue,
-					     chan->count < chan->capacity))
-			return -ERESTARTSYS;
+		for (;;) {
+			if (wait_event_interruptible(chan->write_queue,
+						     READ_ONCE(chan->count) +
+								     count <=
+							     chan->capacity))
+				return -ERESTARTSYS;
 
-		if (mutex_lock_interruptible(&chan->lock))
-			return -ERESTARTSYS;
+			if (mutex_lock_interruptible(&chan->lock))
+				return -ERESTARTSYS;
 
-		available_space = chan->capacity - chan->count;
-	}
+			if (ringbuf_space(chan) >= count)
+				break;
 
-	bytes_to_write = min(count, available_space);
-
-	/* Write potentially wrapped buffer in up to two contiguous chunks */
-	if (chan->head + bytes_to_write <= chan->capacity) {
-		if (copy_from_user(chan->buffer + chan->head, user_buf,
-				   bytes_to_write)) {
 			mutex_unlock(&chan->lock);
-			return -EFAULT;
-		}
-	} else {
-		part1 = chan->capacity - chan->head;
-		part2 = bytes_to_write - part1;
-
-		if (copy_from_user(chan->buffer + chan->head, user_buf,
-				   part1)) {
-			mutex_unlock(&chan->lock);
-			return -EFAULT;
-		}
-		if (copy_from_user(chan->buffer, user_buf + part1, part2)) {
-			mutex_unlock(&chan->lock);
-			return -EFAULT;
 		}
 	}
 
-	chan->head = (chan->head + bytes_to_write) % chan->capacity;
-	chan->count += bytes_to_write;
-	chan->total_written += bytes_to_write;
+	if (ringbuf_copy_from_user(chan, chan->head, ubuf, count)) {
+		mutex_unlock(&chan->lock);
+		return -EFAULT;
+	}
 
-	/* High-watermark anomaly monitoring (>watermark_percent full) */
-	if ((chan->count * 100) / chan->capacity >= chan->watermark_percent) {
-		if (!chan->high_watermark_hit) {
-			chan->high_watermark_hit = 1;
-			pr_warn_ratelimited(
-				"ringbuf%d: High watermark reached (>%d%% capacity, %zu/%zu bytes)\n",
-				chan->id, chan->watermark_percent, chan->count,
-				chan->capacity);
-		}
+	chan->head = (chan->head + count) & chan->mask;
+	chan->count += count;
+	chan->total_written += count;
+
+	if (chan->count >= chan->watermark_bytes && !chan->high_watermark_hit) {
+		chan->high_watermark_hit = 1;
+		pr_warn_ratelimited("ringbuf%d: %d%% watermark reached\n",
+				    chan->id, chan->watermark_percent);
 	}
 
 	mutex_unlock(&chan->lock);
 
-	/* Wake up waiting readers */
 	wake_up_interruptible(&chan->read_queue);
 
-	return bytes_to_write;
+	return count;
 }
 
 static long ringbuf_ioctl(struct file *filp, unsigned int cmd,
