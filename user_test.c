@@ -7,6 +7,8 @@
  *   2. ioctl semantics    - CLEAR keeps lifetime counters, RESET zeroes them
  *   3. integrity          - channels 0/1: 2 producers + 1 blocking consumer,
  *                           every record is sequence- and framing-checked
+ *   4. epoll              - channel 2: EPOLLIN|EPOLLET reader + EPOLLOUT
+ *                           readiness transitions
  *
  * Every phase runs under a watchdog: if a phase overruns its budget, the
  * workers are interrupted with SIGUSR1 and the run fails instead of hanging.
@@ -42,6 +44,8 @@
 #define VERIFY_CHANNELS 2
 #define PRODUCERS_PER_CHANNEL 2
 #define DEFAULT_RECORDS 2000
+#define EPOLL_CHANNEL 2
+#define EPOLL_RECORDS 4096
 #define BENCH_CHANNEL 3
 #define BENCH_REC_SIZE 4096
 #define MAX_PRODUCERS 4
@@ -55,6 +59,7 @@ static atomic_uint g_records_ok;
 static atomic_uint g_records_bad;
 static atomic_uint g_write_errors;
 static atomic_uint g_threads_exited;
+static atomic_uint g_epoll_wakeups;
 
 static unsigned int g_checks_run;
 static unsigned int g_checks_failed;
@@ -396,6 +401,103 @@ struct epoll_arg {
 	int channel;
 };
 
+static void *epoll_reader_thread(void *arg)
+{
+	struct epoll_arg *ea = arg;
+	struct epoll_event ev, events[4];
+	unsigned int last = 0;
+	unsigned int wakeups = 0;
+	char rec[REC_SIZE + 1];
+	int epfd, fd;
+	int i;
+
+	epfd = epoll_create1(0);
+	fd = open(ea->path, O_RDONLY | O_NONBLOCK);
+	if (epfd < 0 || fd < 0) {
+		fprintf(stderr, "epoll ch%d: %s\n", ea->channel,
+			strerror(errno));
+		if (epfd >= 0)
+			close(epfd);
+		if (fd >= 0)
+			close(fd);
+		atomic_fetch_add(&g_records_bad, 1);
+		atomic_fetch_add(&g_threads_exited, 1);
+		return NULL;
+	}
+
+	memset(&ev, 0, sizeof(ev));
+	ev.events = EPOLLIN | EPOLLET;
+	ev.data.fd = fd;
+	if (epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev) < 0) {
+		fprintf(stderr, "epoll_ctl: %s\n", strerror(errno));
+		atomic_fetch_add(&g_records_bad, 1);
+		atomic_fetch_add(&g_threads_exited, 1);
+		close(fd);
+		close(epfd);
+		return NULL;
+	}
+
+	while (!atomic_load(&g_shutdown)) {
+		int nfds = epoll_wait(epfd, events, 4, 100);
+
+		if (nfds < 0) {
+			if (errno == EINTR)
+				continue;
+			fprintf(stderr, "epoll_wait: %s\n", strerror(errno));
+			atomic_fetch_add(&g_records_bad, 1);
+			break;
+		}
+		if (!nfds)
+			continue;
+
+		wakeups++;
+
+		for (i = 0; i < nfds; i++) {
+			for (;;) {
+				int chan, prod;
+				unsigned int seq;
+				ssize_t n;
+
+				/* Edge triggered: drain until -EAGAIN. */
+				n = read(fd, rec, REC_SIZE);
+				if (n < 0) {
+					if (errno == EAGAIN ||
+					    errno == EWOULDBLOCK)
+						break;
+					if (errno == EINTR)
+						continue;
+					fprintf(stderr, "epoll read: %s\n",
+						strerror(errno));
+					atomic_fetch_add(&g_records_bad, 1);
+					break;
+				}
+
+				rec[n] = '\0';
+
+				if (n != REC_SIZE ||
+				    record_parse(rec, REC_SIZE, &chan, &prod,
+						 &seq) ||
+				    chan != ea->channel || prod != 0) {
+					atomic_fetch_add(&g_records_bad, 1);
+					continue;
+				}
+
+				if (seq != last + 1)
+					atomic_fetch_add(&g_records_bad, 1);
+				last = seq;
+				atomic_fetch_add(&g_records_ok, 1);
+			}
+		}
+	}
+
+	close(fd);
+	close(epfd);
+	atomic_fetch_add(&g_epoll_wakeups, wakeups);
+	atomic_fetch_add(&g_threads_exited, 1);
+
+	return NULL;
+}
+
 /* ========================================================================= */
 /* Test sections                                                             */
 /* ========================================================================= */
@@ -643,6 +745,100 @@ static void section_integrity(void)
 		      (unsigned int)(VERIFY_CHANNELS * PRODUCERS_PER_CHANNEL *
 				     g_records_per_producer),
 	      "verified record count matches the number produced");
+}
+
+static void section_epoll(void)
+{
+	unsigned int ok_before = atomic_load(&g_records_ok);
+	unsigned int bad_before = atomic_load(&g_records_bad);
+	struct watchdog wd = { 0 };
+	struct epoll_event ev, events[4];
+	struct producer_arg parg = { 0 };
+	struct epoll_arg earg = { 0 };
+	pthread_t producer, reader;
+	char *big;
+	char path[32];
+	int epfd, fd;
+	int nfds;
+
+	printf("\n[4/6] epoll: EPOLLIN|EPOLLET reader and EPOLLOUT transitions\n");
+
+	snprintf(path, sizeof(path), "/dev/ringbuf%d", EPOLL_CHANNEL);
+	fd = open(path, O_RDWR);
+	if (fd < 0) {
+		check(false, "open(device)");
+		return;
+	}
+	ioctl(fd, RINGBUF_IOCTL_RESET);
+
+	atomic_store(&g_shutdown, false);
+	parg.path = path;
+	parg.channel = EPOLL_CHANNEL;
+	parg.producer = 0;
+	parg.rec_size = REC_SIZE;
+	parg.records = EPOLL_RECORDS;
+	parg.seconds = 0.0;
+	parg.pace_us = 0;
+
+	earg.path = path;
+	earg.channel = EPOLL_CHANNEL;
+
+	pthread_create(&reader, NULL, epoll_reader_thread, &earg);
+	wd.threads[wd.count++] = reader;
+	pthread_create(&producer, NULL, producer_thread, &parg);
+	wd.threads[wd.count++] = producer;
+
+	watchdog_arm(&wd, PHASE_TIMEOUT_SECS);
+
+	pthread_join(producer, NULL);
+	wait_until_drained(fd, 5000);
+
+	stop_workers(&reader, 1);
+	pthread_join(reader, NULL);
+	watchdog_disarm();
+
+	printf("  epoll wakeups while streaming %u records: %u\n",
+	       EPOLL_RECORDS, atomic_load(&g_epoll_wakeups));
+
+	check(atomic_load(&g_records_bad) == bad_before,
+	      "no sequence or framing violations through the epoll path");
+	check(atomic_load(&g_records_ok) - ok_before == EPOLL_RECORDS,
+	      "epoll reader consumed and verified every record");
+	check(atomic_load(&g_epoll_wakeups) > 0,
+	      "EPOLLIN wakeups were delivered to the epoll waiter");
+
+	/* EPOLLOUT readiness: empty -> writable, full -> not writable */
+	big = malloc(g_capacity);
+	if (big) {
+		memset(big, 'B', g_capacity);
+
+		epfd = epoll_create1(0);
+		memset(&ev, 0, sizeof(ev));
+		ev.events = EPOLLOUT;
+		ev.data.fd = fd;
+		epoll_ctl(epfd, EPOLL_CTL_ADD, fd, &ev);
+
+		nfds = epoll_wait(epfd, events, 4, 500);
+		check(nfds == 1 && (events[0].events & EPOLLOUT),
+		      "EPOLLOUT reported while the channel has space");
+
+		xwrite(fd, big, g_capacity);
+		nfds = epoll_wait(epfd, events, 4, 200);
+		check(nfds == 0,
+		      "EPOLLOUT withdrawn while the channel is full");
+
+		ioctl(fd, RINGBUF_IOCTL_CLEAR);
+		nfds = epoll_wait(epfd, events, 4, 500);
+		check(nfds == 1 && (events[0].events & EPOLLOUT),
+		      "EPOLLOUT re-reported after an ioctl CLEAR");
+
+		close(epfd);
+		free(big);
+	} else {
+		check(false, "malloc(capacity)");
+	}
+
+	close(fd);
 }
 
 /* ========================================================================= */
