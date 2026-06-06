@@ -9,6 +9,8 @@
  *                           every record is sequence- and framing-checked
  *   4. epoll              - channel 2: EPOLLIN|EPOLLET reader + EPOLLOUT
  *                           readiness transitions
+ *   5. benchmark          - channel 3: timed 4 KiB record stream, MiB/s and
+ *                           CPU-time efficiency
  *
  * Every phase runs under a watchdog: if a phase overruns its budget, the
  * workers are interrupted with SIGUSR1 and the run fails instead of hanging.
@@ -48,6 +50,8 @@
 #define EPOLL_RECORDS 4096
 #define BENCH_CHANNEL 3
 #define BENCH_REC_SIZE 4096
+#define BENCH_PRODUCERS 2
+#define DEFAULT_BENCH_SECS 2U
 #define MAX_PRODUCERS 4
 #define MAX_THREADS 8
 #define PHASE_TIMEOUT_SECS 30.0
@@ -841,19 +845,123 @@ static void section_epoll(void)
 	close(fd);
 }
 
+static void section_benchmark(unsigned int seconds)
+{
+	unsigned int ok_before = atomic_load(&g_records_ok);
+	unsigned int bad_before = atomic_load(&g_records_bad);
+	struct watchdog wd = { 0 };
+	pthread_t producers[BENCH_PRODUCERS];
+	pthread_t consumer;
+	struct producer_arg pargs[BENCH_PRODUCERS];
+	struct consumer_arg carg = { 0 };
+	struct ringbuf_status st;
+	struct rusage ru0, ru1;
+	double t0, t1, wall, cpu;
+	unsigned long long bytes;
+	char path[32];
+	int ctl;
+	int i;
+
+	printf("\n[5/6] Benchmark: %d producers x %u KiB records for %u s\n",
+	       BENCH_PRODUCERS, BENCH_REC_SIZE / 1024, seconds);
+
+	snprintf(path, sizeof(path), "/dev/ringbuf%d", BENCH_CHANNEL);
+	ctl = open(path, O_RDWR);
+	if (ctl < 0) {
+		check(false, "open(device)");
+		return;
+	}
+	ioctl(ctl, RINGBUF_IOCTL_RESET);
+
+	atomic_store(&g_shutdown, false);
+	carg.path = path;
+	carg.channel = BENCH_CHANNEL;
+	carg.producers = BENCH_PRODUCERS;
+	carg.rec_size = BENCH_REC_SIZE;
+
+	getrusage(RUSAGE_SELF, &ru0);
+	t0 = monotonic_now();
+
+	pthread_create(&consumer, NULL, verify_consumer_thread, &carg);
+	wd.threads[wd.count++] = consumer;
+
+	for (i = 0; i < BENCH_PRODUCERS; i++) {
+		pargs[i].path = path;
+		pargs[i].channel = BENCH_CHANNEL;
+		pargs[i].producer = i;
+		pargs[i].rec_size = BENCH_REC_SIZE;
+		pargs[i].records = 0;
+		pargs[i].seconds = (double)seconds;
+		pargs[i].pace_us = 0;
+		pthread_create(&producers[i], NULL, producer_thread, &pargs[i]);
+		wd.threads[wd.count++] = producers[i];
+	}
+
+	watchdog_arm(&wd, (double)seconds + 30.0);
+
+	for (i = 0; i < BENCH_PRODUCERS; i++)
+		pthread_join(producers[i], NULL);
+
+	wait_until_drained(ctl, 10000);
+	t1 = monotonic_now();
+	getrusage(RUSAGE_SELF, &ru1);
+
+	stop_workers(&consumer, 1);
+	pthread_join(consumer, NULL);
+	watchdog_disarm();
+
+	st = status_or_die(ctl);
+	bytes = (unsigned long long)st.total_read;
+	wall = t1 - t0;
+	cpu = (double)(ru1.ru_utime.tv_sec - ru0.ru_utime.tv_sec) +
+	      (double)(ru1.ru_utime.tv_usec - ru0.ru_utime.tv_usec) / 1e6 +
+	      (double)(ru1.ru_stime.tv_sec - ru0.ru_stime.tv_sec) +
+	      (double)(ru1.ru_stime.tv_usec - ru0.ru_stime.tv_usec) / 1e6;
+
+	printf("\n  wall time          : %.3f s (includes drain)\n", wall);
+	printf("  records written    : %llu\n",
+	       (unsigned long long)st.total_written / BENCH_REC_SIZE);
+	printf("  bytes delivered    : %llu\n", bytes);
+	printf("  write throughput   : %.1f MiB/s\n",
+	       ((double)st.total_written / 1048576.0) / wall);
+	printf("  read throughput    : %.1f MiB/s\n",
+	       ((double)bytes / 1048576.0) / wall);
+	printf("  CPU time           : %.3f s (%.0f%% of wall)\n", cpu,
+	       wall > 0.0 ? 100.0 * cpu / wall : 0.0);
+	printf("  bytes per CPU-s    : %.1f MiB\n",
+	       cpu > 0.0 ? ((double)bytes / 1048576.0) / cpu : 0.0);
+	printf("  write syscalls     : %llu (4 KiB each)\n",
+	       (unsigned long long)st.total_written / BENCH_REC_SIZE);
+
+	check(st.total_written == st.total_read && st.count == 0,
+	      "all benchmark data was delivered");
+	check(st.dropped_msgs == 0,
+	      "blocking producers never had to drop a message");
+	check(atomic_load(&g_records_bad) == bad_before,
+	      "no integrity violations under sustained load");
+	check(atomic_load(&g_records_ok) - ok_before ==
+		      (unsigned int)(st.total_written / BENCH_REC_SIZE),
+	      "every benchmark record was verified");
+
+	close(ctl);
+}
+
 /* ========================================================================= */
 /* Device-free self test                                                     */
 /* ========================================================================= */
 
 static void print_usage(const char *prog)
 {
-	printf("usage: %s [--records N]\n", prog);
+	printf("usage: %s [--records N] [--bench-secs N]\n", prog);
 	printf("  --records N      records per producer in the integrity test (default %u)\n",
 	       DEFAULT_RECORDS);
+	printf("  --bench-secs N   benchmark duration in seconds, 0 to skip (default %u)\n",
+	       DEFAULT_BENCH_SECS);
 }
 
 int main(int argc, char **argv)
 {
+	unsigned int bench_secs = DEFAULT_BENCH_SECS;
 	char path[32];
 	int fds[NUM_CHANNELS];
 	int i;
@@ -863,6 +971,10 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
 			print_usage(argv[0]);
 			return EXIT_SUCCESS;
+		}
+		if (!strcmp(argv[i], "--bench-secs") && i + 1 < argc) {
+			bench_secs = (unsigned int)strtoul(argv[++i], NULL, 10);
+			continue;
 		}
 		if (!strcmp(argv[i], "--records") && i + 1 < argc) {
 			g_records_per_producer =
@@ -898,6 +1010,11 @@ int main(int argc, char **argv)
 	section_error_paths(BENCH_CHANNEL);
 	section_ioctl_semantics(BENCH_CHANNEL);
 	section_integrity();
+	section_epoll();
+	if (bench_secs)
+		section_benchmark(bench_secs);
+	else
+		printf("\n[5/6] Benchmark skipped (--bench-secs 0)\n");
 
 	for (i = 0; i < NUM_CHANNELS; i++)
 		close(fds[i]);
