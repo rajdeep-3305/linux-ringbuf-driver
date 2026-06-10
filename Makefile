@@ -1,35 +1,92 @@
 # SPDX-License-Identifier: GPL-2.0
+#
+# Build, load and exercise the ringbuf character device driver.
+#
+#   make            - build the module and the user space harness
+#   make check      - static analysis (checkpatch, sparse, W=1, harness -Werror)
+#   make selftest   - run the device-free record codec tests (no root needed)
+#   make load       - insert the module and create /dev/ringbuf[0-3]
+#   make unload     - remove the module
+#   make test       - full end-to-end validation (needs root)
+#   make format     - reformat the sources with the kernel .clang-format
+#   make clean      - remove all build artefacts
 
 obj-m += ringbuf_driver.o
 
-KDIR ?= /lib/modules/$(shell uname -r)/build
-PWD  := $(shell pwd)
-CC   ?= gcc
+HARNESS		:= user_test
+KDIR		?= /lib/modules/$(shell uname -r)/build
+PWD		:= $(shell pwd)
 
-KERNEL_COMPILER := $(shell grep -s "CONFIG_CC_IS_CLANG=y" $(KDIR)/.config)
-ifneq ($(KERNEL_COMPILER),)
-LLVM_OPT := LLVM=1 CC=clang
+HARNESS_CC	?= cc
+CFLAGS_HARNESS	:= -Wall -Wextra -Werror -O2 -pthread
+
+# Modules must be built with the compiler family the running kernel was built
+# with: clang-built kernels pass clang-only flags that gcc cannot handle.
+KERNEL_CC_IS_CLANG := $(shell grep -qs '^CONFIG_CC_IS_CLANG=y' \
+		       $(KDIR)/include/config/auto.conf $(KDIR)/.config \
+		       && echo 1)
+ifeq ($(KERNEL_CC_IS_CLANG),1)
+KBUILD_ARGS	:= LLVM=1 CC=clang
 else
-LLVM_OPT :=
+KBUILD_ARGS	:=
 endif
 
-all: modules user_test
+# Best effort lookup so "make check" also works on hosts without a kernel
+# source tree: the in-tree script is preferred, /usr/src is a fallback.
+CHECKPATCH	?= $(firstword $(wildcard $(KDIR)/scripts/checkpatch.pl \
+		   /usr/src/linux*/scripts/checkpatch.pl \
+		   /usr/src/*/scripts/checkpatch.pl))
+
+.PHONY: all modules harness check selftest load unload test format clean
+
+all: modules harness
 
 modules:
-	$(MAKE) -C $(KDIR) M=$(PWD) $(LLVM_OPT) modules
+	$(MAKE) -C $(KDIR) M=$(PWD) $(KBUILD_ARGS) modules
 
-user_test: user_test.c ringbuf_ioctl.h
-	$(CC) -Wall -O2 -pthread user_test.c -o user_test
+harness: $(HARNESS)
 
-clean:
-	$(MAKE) -C $(KDIR) M=$(PWD) clean
-	rm -f user_test
+$(HARNESS): user_test.c ringbuf_ioctl.h
+	$(HARNESS_CC) $(CFLAGS_HARNESS) user_test.c -o $@
 
-load:
+check: harness
+	@echo "== harness: -Wall -Wextra -Werror =="
+	$(HARNESS_CC) $(CFLAGS_HARNESS) -fsyntax-only user_test.c
+	@echo "== module: W=1 =="
+	$(MAKE) -C $(KDIR) M=$(PWD) $(KBUILD_ARGS) W=1 modules
+	@if command -v sparse >/dev/null 2>&1; then \
+		echo "== module: sparse (C=1) =="; \
+		$(MAKE) -C $(KDIR) M=$(PWD) $(KBUILD_ARGS) C=1 modules; \
+	else \
+		echo "== sparse not installed, skipping =="; \
+	fi
+	@if [ -f "$(CHECKPATCH)" ]; then \
+		echo "== checkpatch --strict (file mode) =="; \
+		for f in ringbuf_driver.c user_test.c ringbuf_ioctl.h; do \
+			printf '%-20s ' "$$f"; \
+			perl $(CHECKPATCH) --no-tree --strict --no-signoff -f $$f | \
+				grep -E '^total:' || true; \
+		done; \
+	else \
+		echo "== checkpatch.pl not found, skipping =="; \
+	fi
+
+selftest: harness
+	./$(HARNESS) --selftest
+
+load: modules
 	sudo insmod ringbuf_driver.ko
-	sudo chmod 666 /dev/ringbuf*
+	@ls -l /dev/ringbuf0 /dev/ringbuf1 /dev/ringbuf2 /dev/ringbuf3
 
 unload:
-	sudo rmmod ringbuf_driver
+	@if lsmod | grep -q '^ringbuf_driver'; then sudo rmmod ringbuf_driver; fi
 
-.PHONY: all modules clean load unload
+test: all
+	sudo ./benchmark.sh
+
+format:
+	clang-format -i ringbuf_driver.c ringbuf_ioctl.h user_test.c
+
+clean:
+	$(MAKE) -C $(KDIR) M=$(PWD) $(KBUILD_ARGS) clean
+	rm -f $(HARNESS)
