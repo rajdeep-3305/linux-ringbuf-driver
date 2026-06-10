@@ -1042,13 +1042,64 @@ static void section_sysfs(void)
 /* Device-free self test                                                     */
 /* ========================================================================= */
 
+/*
+ * Validates the record codec used by the verifier itself. This runs without
+ * the module loaded (and therefore in CI), so a broken verifier cannot hide
+ * data corruption.
+ */
+static void section_selftest(void)
+{
+	char rec[BENCH_REC_SIZE];
+	bool parsed;
+	int chan, prod;
+	unsigned int seq;
+
+	printf("[selftest] record codec\n");
+
+	record_init(rec, REC_SIZE, 1, 2, 7);
+	parsed = record_parse(rec, REC_SIZE, &chan, &prod, &seq) == 0 &&
+		 chan == 1 && prod == 2 && seq == 7;
+	check(parsed,
+	      "record round-trips with the right channel, producer and sequence");
+
+	record_init(rec, REC_SIZE, 0, 0, 12345678U);
+	parsed = record_parse(rec, REC_SIZE, &chan, &prod, &seq) == 0 &&
+		 chan == 0 && prod == 0 && seq == 12345678U;
+	check(parsed, "sequence numbers survive the fixed-width field");
+
+	record_init(rec, BENCH_REC_SIZE, 3, 1, 42);
+	parsed = record_parse(rec, BENCH_REC_SIZE, &chan, &prod, &seq) == 0 &&
+		 chan == 3 && prod == 1 && seq == 42;
+	check(parsed, "4 KiB benchmark records use the same codec");
+
+	record_init(rec, REC_SIZE, 1, 0, 1);
+	rec[30] = 'X';
+	check(record_parse(rec, REC_SIZE, &chan, &prod, &seq) != 0,
+	      "corrupted payload byte is rejected");
+
+	record_init(rec, REC_SIZE, 1, 0, 1);
+	rec[REC_SIZE - 1] = 'X';
+	check(record_parse(rec, REC_SIZE, &chan, &prod, &seq) != 0,
+	      "missing record terminator is rejected");
+
+	memset(rec, '?', REC_SIZE);
+	check(record_parse(rec, REC_SIZE, &chan, &prod, &seq) != 0,
+	      "garbage record is rejected");
+
+	char small[16] = "CH0";
+
+	check(record_parse(small, sizeof(small), &chan, &prod, &seq) != 0,
+	      "undersized record is rejected");
+}
+
 static void print_usage(const char *prog)
 {
-	printf("usage: %s [--records N] [--bench-secs N]\n", prog);
+	printf("usage: %s [--records N] [--bench-secs N] [--selftest]\n", prog);
 	printf("  --records N      records per producer in the integrity test (default %u)\n",
 	       DEFAULT_RECORDS);
 	printf("  --bench-secs N   benchmark duration in seconds, 0 to skip (default %u)\n",
 	       DEFAULT_BENCH_SECS);
+	printf("  --selftest       only run the device-free record codec tests\n");
 }
 
 int main(int argc, char **argv)
@@ -1063,6 +1114,13 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) {
 			print_usage(argv[0]);
 			return EXIT_SUCCESS;
+		}
+		if (!strcmp(argv[i], "--selftest")) {
+			install_signal_handlers();
+			section_selftest();
+			printf("\n  selftest: %u run, %u failed\n",
+			       g_checks_run, g_checks_failed);
+			return g_checks_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 		}
 		if (!strcmp(argv[i], "--bench-secs") && i + 1 < argc) {
 			bench_secs = (unsigned int)strtoul(argv[++i], NULL, 10);
