@@ -11,6 +11,7 @@
  *                           readiness transitions
  *   5. benchmark          - channel 3: timed 4 KiB record stream, MiB/s and
  *                           CPU-time efficiency
+ *   6. sysfs              - telemetry snapshot, watermark and clear controls
  *
  * Every phase runs under a watchdog: if a phase overruns its budget, the
  * workers are interrupted with SIGUSR1 and the run fails instead of hanging.
@@ -946,6 +947,97 @@ static void section_benchmark(unsigned int seconds)
 	close(ctl);
 }
 
+static int sysfs_read_int(const char *path, int *out)
+{
+	FILE *f = fopen(path, "r");
+	int v;
+
+	if (!f)
+		return -1;
+	if (fscanf(f, "%d", &v) != 1) {
+		fclose(f);
+		return -1;
+	}
+	fclose(f);
+	*out = v;
+
+	return 0;
+}
+
+static int sysfs_write(const char *path, const char *val)
+{
+	FILE *f = fopen(path, "w");
+	int rc;
+
+	if (!f)
+		return errno == EACCES ? -EACCES : -errno;
+
+	rc = fprintf(f, "%s", val);
+	if (fclose(f) != 0 || rc < 0)
+		return -errno;
+
+	return 0;
+}
+
+static void section_sysfs(void)
+{
+	char path[128];
+	char line[256];
+	unsigned int lines = 0;
+	FILE *f;
+	int v;
+	int rc;
+
+	printf("\n[6/6] sysfs telemetry and controls\n");
+
+	snprintf(path, sizeof(path), "/sys/class/ringbuf_class/ringbuf0/stats");
+	f = fopen(path, "r");
+	check(f, "stats node is readable");
+	if (f) {
+		bool has_capacity = false, has_dropped = false;
+
+		while (fgets(line, sizeof(line), f)) {
+			if (strstr(line, "Capacity:"))
+				has_capacity = true;
+			if (strstr(line, "Dropped Messages:"))
+				has_dropped = true;
+			lines++;
+		}
+		fclose(f);
+		printf("  %s: %u lines\n", path, lines);
+		check(has_capacity && has_dropped,
+		      "stats exports capacity and drop telemetry");
+	}
+
+	snprintf(path, sizeof(path),
+		 "/sys/class/ringbuf_class/ringbuf0/watermark");
+	rc = sysfs_read_int(path, &v);
+	check(rc == 0 && v == 80, "watermark reads back its default (80)");
+
+	rc = sysfs_write(path, "85\n");
+	if (rc == -EACCES) {
+		note_skipped("sysfs write tests need root (re-run with sudo)");
+	} else {
+		check(rc == 0, "watermark accepts a valid value (85)");
+		check(sysfs_read_int(path, &v) == 0 && v == 85,
+		      "new watermark value reads back");
+		check(sysfs_write(path, "0\n") == -EINVAL,
+		      "watermark rejects 0 with EINVAL");
+		check(sysfs_write(path, "100\n") == -EINVAL,
+		      "watermark rejects 100 with EINVAL");
+		check(sysfs_write(path, "banana\n") == -EINVAL,
+		      "watermark rejects non-numeric input with EINVAL");
+		check(sysfs_write(path, "80\n") == 0,
+		      "watermark restored to 80");
+
+		snprintf(path, sizeof(path),
+			 "/sys/class/ringbuf_class/ringbuf0/clear");
+		check(sysfs_write(path, "1\n") == 0, "clear accepts 1");
+		check(sysfs_write(path, "0\n") == -EINVAL,
+		      "clear rejects 0 with EINVAL");
+	}
+}
+
 /* ========================================================================= */
 /* Device-free self test                                                     */
 /* ========================================================================= */
@@ -1015,6 +1107,7 @@ int main(int argc, char **argv)
 		section_benchmark(bench_secs);
 	else
 		printf("\n[5/6] Benchmark skipped (--bench-secs 0)\n");
+	section_sysfs();
 
 	for (i = 0; i < NUM_CHANNELS; i++)
 		close(fds[i]);
