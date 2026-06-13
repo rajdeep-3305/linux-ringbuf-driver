@@ -1,62 +1,85 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0
-# ==============================================================================
-# benchmark.sh - Automated Validation & Benchmarking for ringbuf_driver
-# Author: Rajdeep Biswas <rajdeepbiswas3305@gmail.com>
-# ==============================================================================
+#
+# End-to-end validation of the ringbuf driver:
+#   build -> self test -> load -> harness -> sysfs -> dmesg -> unload
+#
+# Usage: sudo ./benchmark.sh [--records N] [--bench-secs N]
+# Exit status: 0 if the harness reports PASS, 1 otherwise.
 
 set -euo pipefail
 
-MODULE_NAME="ringbuf_driver"
-CLASS_DIR="/sys/class/ringbuf_class"
-DEV_PREFIX="/dev/ringbuf"
+MODULE=ringbuf_driver
+HARNESS=./user_test
+LOG=bench-output.txt
+FAIL=0
+LOADED=0
 
-echo "====================================================================="
-echo "   Linux Ring Buffer Driver Automated Benchmark & Sysfs Test Suite   "
-echo "====================================================================="
+info() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
-# Ensure binaries are built
-if [[ ! -f "${MODULE_NAME}.ko" ]] || [[ ! -f "user_test" ]]; then
-    echo ">> Building kernel module and user-space test harness..."
-    make
-fi
+cleanup() {
+	if [ "$LOADED" -eq 1 ]; then
+		info "unloading $MODULE"
+		$SUDO rmmod "$MODULE" || true
+	fi
+}
+trap cleanup EXIT
 
-# Load module if not already loaded
-if ! lsmod | grep -q "^ringbuf_driver"; then
-    echo ">> Loading ${MODULE_NAME}.ko into kernel..."
-    sudo insmod "${MODULE_NAME}.ko" buffer_size=65536 debug_log=0
-    sudo chmod 666 ${DEV_PREFIX}*
+if [ "$(id -u)" -eq 0 ]; then
+	SUDO=
+elif sudo -n true 2>/dev/null; then
+	SUDO=sudo
 else
-    echo ">> Module ${MODULE_NAME}.ko is already loaded."
+	echo "error: loading a kernel module needs root" >&2
+	echo "       run 'sudo $0' or configure passwordless sudo" >&2
+	exit 1
 fi
 
-echo ""
-echo ">> [1/4] Inspecting Initial Sysfs Observability State:"
-if [[ -d "${CLASS_DIR}/ringbuf0" ]]; then
-    cat "${CLASS_DIR}/ringbuf0/stats"
-    echo "  Current Watermark: $(cat "${CLASS_DIR}/ringbuf0/watermark")%"
+info "building module and harness"
+make -s all
+
+info "harness self test (no device needed)"
+"$HARNESS" --selftest
+
+if lsmod | grep -q "^${MODULE}"; then
+	info "removing stale $MODULE"
+	$SUDO rmmod "$MODULE"
+fi
+
+info "loading $MODULE"
+$SUDO insmod "${MODULE}.ko"
+LOADED=1
+ls -l /dev/ringbuf[0-3]
+
+info "running validation harness"
+set +e
+"$HARNESS" "$@" 2>&1 | tee "$LOG"
+HARNESS_STATUS=${PIPESTATUS[0]}
+set -e
+[ "$HARNESS_STATUS" -eq 0 ] || FAIL=1
+
+info "sysfs sample (channel 0)"
+cat /sys/class/ringbuf_class/ringbuf0/stats
+
+info "rejecting invalid sysfs input (expected to fail)"
+if echo 0 > /sys/class/ringbuf_class/ringbuf0/watermark 2>/dev/null; then
+	echo "error: watermark accepted an out-of-range value" >&2
+	FAIL=1
 else
     echo "  Notice: ${CLASS_DIR} not found. Are permissions set?"
 fi
 
-echo ""
-echo ">> [2/4] Testing Dynamic Sysfs Reconfiguration:"
-echo "  Setting Channel 0 Watermark Threshold to 85% via sysfs..."
-echo 85 | sudo tee "${CLASS_DIR}/ringbuf0/watermark" > /dev/null
-echo "  Verified new threshold: $(cat "${CLASS_DIR}/ringbuf0/watermark")%"
+info "kernel log (filtered)"
+$SUDO dmesg | grep -i "$MODULE" | tail -n 20 || true
 
-echo ""
-echo ">> [3/4] Running Multi-Channel & epoll Concurrency Benchmark Suite:"
-./user_test
+info "key metrics"
+grep -E 'throughput|bytes per CPU-s|records written|CPU time|records verified|integrity violations|result' \
+	"$LOG" || true
 
-echo ""
-echo ">> [4/4] Testing Sysfs Buffer Flush Control:"
-echo "  Flushing Channel 0 buffer via sysfs write..."
-echo 1 | sudo tee "${CLASS_DIR}/ringbuf0/clear" > /dev/null
-echo "  Post-flush Channel 0 Stats:"
-cat "${CLASS_DIR}/ringbuf0/stats"
-
-echo ""
-echo "====================================================================="
-echo "✓ All automated driver benchmarks and sysfs controls passed!"
-echo "====================================================================="
+info "summary"
+if [ "$FAIL" -eq 0 ]; then
+	echo "PASS - all sections reported success"
+else
+	echo "FAIL - see $LOG for details"
+fi
+exit "$FAIL"
