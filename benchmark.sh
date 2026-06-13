@@ -66,7 +66,7 @@ if echo 0 > /sys/class/ringbuf_class/ringbuf0/watermark 2>/dev/null; then
 	echo "error: watermark accepted an out-of-range value" >&2
 	FAIL=1
 else
-    echo "  Notice: ${CLASS_DIR} not found. Are permissions set?"
+	echo "watermark rejected 0 as expected"
 fi
 
 info "kernel log (filtered)"
