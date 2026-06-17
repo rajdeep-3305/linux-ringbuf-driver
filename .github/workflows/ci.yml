@@ -1,20 +1,29 @@
 # SPDX-License-Identifier: GPL-2.0
+#
+# Build and static analysis for the ringbuf driver.
+#
+# Runtime validation (insmod + integrity harness) is intentionally not part of
+# CI: GitHub-hosted runners build against a kernel they cannot load (the header
+# packages are for a different release than the running one and the runner is a
+# VM without module privileges). Run "sudo ./benchmark.sh" on a machine whose
+# kernel matches the headers for the full end-to-end suite; see
+# docs/VALIDATION.md.
 name: Linux Kernel Driver CI
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [main, master]
   pull_request:
-    branches: [ main, master ]
+  workflow_dispatch:
 
 jobs:
-  build-and-test:
-    name: Build Kernel Module & Test Suite
-    runs-on: ubuntu-latest
+  build:
+    name: Build and static analysis
+    runs-on: ubuntu-24.04
 
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v5
 
       - name: Install toolchain
         run: |
@@ -26,15 +35,46 @@ jobs:
             || sudo apt-get install -y --no-install-recommends \
                  linux-headers-generic
 
-      - name: Build User-Space Validation Suite
+      - name: Resolve kernel build directory
         run: |
-          gcc -Wall -Werror -O2 -pthread user_test.c -o user_test
-          echo "User-space test suite compiled successfully."
+          if [ -d "/lib/modules/$(uname -r)/build" ]; then
+            KDIR="/lib/modules/$(uname -r)/build"
+          else
+            KDIR="$(ls -d /usr/src/linux-headers-* 2>/dev/null | sort -V | tail -n1)"
+          fi
+          test -n "$KDIR" -a -d "$KDIR"
+          echo "KDIR=$KDIR" >> "$GITHUB_ENV"
+          echo "running kernel: $(uname -r)"
+          echo "building against: $(cat "$KDIR/Makefile" | head -n5 | grep -m1 VERSION || true) $KDIR"
 
-      - name: Build Kernel Module (Out-of-tree)
+      - name: Build module (W=1)
+        run: make KDIR="$KDIR" modules
+
+      - name: Build harness (-Wall -Wextra -Werror)
+        run: make harness
+
+      - name: Harness self test (no device needed)
+        run: make selftest
+
+      - name: Sparse
+        run: make KDIR="$KDIR" C=1 modules
+
+      - name: checkpatch (informational)
         run: |
-          KVER=$(ls /lib/modules | tail -n 1)
-          echo "Building against kernel headers: ${KVER}"
-          make KDIR="/lib/modules/${KVER}/build" modules
-          ls -lh ringbuf_driver.ko
-          echo "Kernel module built successfully."
+          CHECKPATCH="$KDIR/scripts/checkpatch.pl"
+          if [ ! -f "$CHECKPATCH" ]; then
+            echo "checkpatch.pl is not shipped with the header package; fetching it"
+            CHECKPATCH=/tmp/checkpatch.pl
+            curl -fsSL -o "$CHECKPATCH" \
+              https://raw.githubusercontent.com/torvalds/linux/master/scripts/checkpatch.pl \
+              || { echo "download failed, skipping style check"; exit 0; }
+            chmod +x "$CHECKPATCH"
+          fi
+          status=0
+          for f in ringbuf_driver.c user_test.c ringbuf_ioctl.h; do
+            echo "::group::$f"
+            perl "$CHECKPATCH" --no-tree --strict --no-signoff -f "$f" \
+              | grep -E "^(ERROR|WARNING|CHECK|total):" || true
+            echo "::endgroup::"
+          done
+          exit "$status"
