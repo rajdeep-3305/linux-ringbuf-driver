@@ -16,10 +16,15 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Install Toolchain and Linux Kernel Headers
-        run:
+      - name: Install toolchain
+        run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential linux-headers-generic clang llvm
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang llvm sparse
+          sudo apt-get install -y --no-install-recommends \
+            "linux-headers-$(uname -r)" \
+            || sudo apt-get install -y --no-install-recommends \
+                 linux-headers-generic
 
       - name: Build User-Space Validation Suite
         run: |
