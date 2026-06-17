@@ -1,114 +1,191 @@
-# Multi-Channel Linux Character Device Driver with epoll & Sysfs Telemetry
+# linux-ringbuf-driver
 
-A high-concurrency Linux Loadable Kernel Module (LKM) implementing a multi-channel FIFO circular ring buffer character device (`/dev/ringbuf0` through `/dev/ringbuf3`).
+A multi-channel Linux character device driver that turns a circular buffer into
+`/dev/ringbuf0` .. `/dev/ringbuf3`, with blocking and non-blocking I/O,
+`epoll`/`select` support, sysfs telemetry, an `ioctl` control interface and an
+integrity-verified test suite.
 
-Built to demonstrate low-level kernel subsystems: dynamic minor device routing, thread-safe user/kernel data streaming (`copy_to_user`/`copy_from_user`), asynchronous multiplexing via `.poll` (`epoll`/`select`), sysfs diagnostics (`/sys/class/ringbuf_class/`), dynamic watermark reconfiguration, and custom IOCTL controls.
+[![CI](https://github.com/rajdeep-3305/linux-ringbuf-driver/actions/workflows/ci.yml/badge.svg)](https://github.com/rajdeep-3305/linux-ringbuf-driver/actions/workflows/ci.yml)
+[![License: GPL-2.0](https://img.shields.io/badge/license-GPL--2.0-blue.svg)](LICENSE)
 
----
+## What it is
 
-## Architecture & Core Subsystems
+Four independent FIFO channels, each with its own ring buffer, lock, wait
+queues and sysfs node. Data written to one channel never blocks another.
+The driver is small enough to read in one sitting (~680 lines) but exercises the
+parts of the kernel that stream/telemetry drivers actually live in: wait queues,
+`poll()`, `copy_to_user()` on a faulting user buffer, an `ioctl` ABI that stays
+compatible between 32- and 64-bit user space, and module lifetime/refcounting.
 
-### 1. Multi-Channel Minor Device Routing
-* Allocates a pool of 4 independent minor device nodes (`/dev/ringbuf0` to `/dev/ringbuf3`).
-* In `open()`, the driver resolves `iminor(inode)` to bind the file descriptor directly to an isolated ring buffer instance in `filp->private_data`.
-* Channels operate independently with isolated memory allocations, wait-queues, and locks, eliminating cross-channel lock contention.
+Device nodes are created by udev as `root:root 0660`; the commands below assume
+the demo runs as root (`sudo -i`), or make them accessible first with
+`sudo chmod 666 /dev/ringbuf[0-3]`.
 
-### 2. Event-Driven Asynchronous I/O (`.poll`)
-* Implements `.poll = ringbuf_poll` using `poll_wait` on separate read and write wait queues.
-* Fully compatible with standard Linux event multiplexers (`epoll`, `poll`, `select`).
-* Returns `EPOLLIN | EPOLLRDNORM` when readable data is present, and `EPOLLOUT | EPOLLWRNORM` when buffer space is available.
-
-### 3. Sysfs Observability & Control Interface
-* Automatically registers diagnostic and control nodes under `/sys/class/ringbuf_class/ringbufN/`:
-  * `stats` (Read-Only): Live telemetry of capacity, current utilization percentage, head/tail offsets, total I/O byte counts, and dropped frames.
-  * `clear` (Write-Only): Allows administrators to flush buffers directly from the shell (`echo 1 > clear`).
-  * `watermark` (Read-Write): Dynamically reconfigure buffer pressure alert thresholds (1–99%) at runtime via shell (`echo 85 > watermark`).
-
-### 4. Proactive Watermark Monitoring
-* Monitors buffer fullness during write operations.
-* When capacity crosses the configurable high-watermark threshold (default 80%), the driver trips an anomaly flag and emits rate-limited kernel warnings (`pr_warn_ratelimited`) to alert system daemons before dropped packets occur.
-
-### 5. Concurrency & Synchronization Model
-* **Sleepable Serialization:** Employs `struct mutex` to serialize read and write paths. Because `copy_to_user()` and `copy_from_user()` can cause page faults requiring disk I/O, sleepable mutexes prevent illegal sleeping-while-atomic violations that occur with spinlocks.
-* **Non-Contiguous Wrap Handling:** Dynamically handles circular buffer wrap-around in up to two contiguous chunks to guarantee zero data corruption.
-* **Blocking & Non-Blocking Modes:** Integrates kernel wait-queues (`wait_event_interruptible`) alongside `O_NONBLOCK` support returning `-EAGAIN`.
-
----
-
-## Project Structure
-
-```text
-.
-├── Makefile                  # Kbuild module & user-space compilation script
-├── benchmark.sh              # Automated benchmark & sysfs verification script
-├── ringbuf_driver.c          # Multi-channel LKM with .poll, sysfs & IOCTL
-├── ringbuf_ioctl.h           # Shared IOCTL command definitions & status structures
-├── user_test.c               # Multi-threaded validation harness & epoll benchmark
-├── .github/workflows/ci.yml  # GitHub Actions automated build pipeline
-└── README.md                 # Technical documentation & architecture guide
+```console
+$ sudo make load                     # insmod + /dev/ringbuf[0-3]
+$ echo "hello" > /dev/ringbuf0       # 6-byte message, buffered
+$ dd if=/dev/ringbuf0 bs=6 count=1   # read it back: "hello"
+$ cat /sys/class/ringbuf_class/ringbuf0/stats
+Channel ID:          0
+Capacity:            65536 bytes
+Utilization:         0 bytes (0%)
+Watermark:           80% (52428 bytes)
+Head Offset:         6
+Tail Offset:         6
+Total Written:       6 bytes
+Total Read:          6 bytes
+Dropped Messages:    0
+Dropped Bytes:       0
+High Watermark Hit:  NO
 ```
 
----
+## What this demonstrates
 
-## Building & Verification
+| Area | Where to look |
+|---|---|
+| Character device plumbing (`cdev`, `dev_t`, minor -> instance, `class`/`device`) | `ringbuf_driver.c: ringbuf_init()` |
+| Blocking I/O with interruptible waits and lost-wakeup-safe re-checks | `ringbuf_read()`, `ringbuf_write()` |
+| `poll()` / `epoll` readiness, edge-triggered draining, lock-free snapshots | `ringbuf_poll()` |
+| `ioctl` ABI design: fixed-width UAPI types, `_IOC_*` validation, `compat_ioctl` | `ringbuf_ioctl.h`, `ringbuf_ioctl()` |
+| sysfs attributes with input validation | `stats_show()`, `watermark_store()`, `clear_store()` |
+| Concurrency reasoning (mutex vs spinlock, wait queues, atomic sizing) | `docs/DESIGN.md` |
+| Defensive error handling and unwinding on init failures | `ringbuf_init()`, `err_channels:` |
+| Kernel coding style + `checkpatch --strict` hygiene | `make check` |
+| Measurement instead of guessing: throughput, CPU efficiency, syscalls | `user_test.c` section 5 |
+| Testing that can actually fail: sequence-verified integrity checks | `user_test.c` sections 1-4 |
 
-### Prerequisites
-* Linux Kernel Headers (`linux-headers-$(uname -r)`)
-* GCC or Clang (`LLVM=1` supported automatically)
-* Make
+## Design in one picture
 
-### Build Module and Test Suite
-```bash
-make
+```
+  /dev/ringbufN        ringbuf_channel                 waits on
+  -------------        ---------------                 --------
+  write(2)  -------->  +---------------------+ <------- write_queue: "space"
+                        | buffer[capacity]    |
+  read(2)   <--------  |  head / tail / count| <------- read_queue:  "data"
+                        +---------------------+
+  poll(2)   -------->  READ_ONCE(count) -> EPOLLIN/EPOLLOUT
+  ioctl(2)  -------->  CLEAR | RESET | GET_STATUS
+  sysfs     <--------> stats | watermark | clear
 ```
 
-### Automated Benchmark & Verification Script
-Run the automated end-to-end benchmark script:
-```bash
-./benchmark.sh
+Highlights, with the reasoning in [`docs/DESIGN.md`](docs/DESIGN.md):
+
+* **Message-atomic writes.** A `write()` either buffers the whole message or
+  fails: `-EMSGSIZE` if it can never fit, `-EAGAIN`/blocking wait if it does not
+  fit right now. Records are never torn, and readers never see half a record.
+* **No spurious "EOF".** Blocking reads re-check the buffer under the lock after
+  a wakeup, so a racing reader can never observe an empty channel and return 0
+  bytes (`read(2)` would interpret that as end of file).
+* **Lock-free `poll()`.** Readiness is taken from a `READ_ONCE()` snapshot, so
+  `epoll_wait()` never queues behind a writer that is faulting in a large
+  `copy_from_user()`. Every state change is followed by a wakeup, so no
+  readiness is lost.
+* **Power-of-two ring.** Capacity is validated at load time and index arithmetic
+  uses `& mask`, keeping a division out of the hot path; the high-watermark
+  percentage is precomputed into a byte threshold for the same reason.
+* **Honest instrumentation.** `dropped_msgs`/`dropped_bytes` count refused
+  writes, `total_written`/`total_read` count accepted bytes, and `CLEAR`
+  (drop data, keep counters) is distinct from `RESET` (drop data, zero
+  counters).
+
+## Quick start
+
+Requirements: kernel headers for the running kernel (`linux-headers-*` or a
+kernel source tree), `make`, a C compiler, and root to load modules.
+
+```console
+$ make                # build the module and the harness
+$ make selftest       # record codec tests, no module and no root needed
+$ make check          # W=1, checkpatch --strict, -Wextra -Werror (+ sparse if installed)
+$ sudo make load      # insmod, creates /dev/ringbuf[0-3]
+$ sudo make test      # full validation suite (integrity, epoll, benchmark)
+$ sudo make unload
 ```
 
-### Manual Step-by-Step Testing
-1. **Load Driver and Set Permissions:**
-   ```bash
-   make load
-   ```
-   *(Or manually: `sudo insmod ringbuf_driver.ko && sudo chmod 666 /dev/ringbuf*`)*
+Distributions that build their kernel with clang (this one does) are detected
+automatically and the module is built with `LLVM=1`; override with
+`make KBUILD_ARGS=...` if needed.
 
-2. **Verify Device Registration in Kernel Logs:**
-   ```bash
-   dmesg | tail -n 10
-   ```
-   *Output shows 4 channels dynamically initialized at `/dev/ringbuf0` through `/dev/ringbuf3`.*
+## A five minute demo
 
-3. **Run Validation Suite:**
-   ```bash
-   ./user_test
-   ```
-   *The test harness spawns concurrent reader/writer pthreads across multiple channels alongside an active `epoll` listener thread, verifying data integrity and reporting IOCTL and sysfs metrics.*
+```console
+# window 1
+$ sudo make load && dmesg | tail -n 6
 
-4. **Inspect Live Sysfs Diagnostics:**
-   ```bash
-   cat /sys/class/ringbuf_class/ringbuf0/stats
-   ```
+# window 2 - the full gate: error paths, ioctl semantics, 2 channels x
+# 2 producers with sequence verification, epoll, benchmark, sysfs
+$ sudo ./benchmark.sh
 
-5. **Dynamically Adjust Watermark Threshold:**
-   ```bash
-   echo 85 | sudo tee /sys/class/ringbuf_class/ringbuf0/watermark
-   ```
+# window 3 - blocking I/O by hand
+$ cat /dev/ringbuf0                 # blocks: the channel is empty
+# window 2
+$ printf 'hello ring buffer\n' > /dev/ringbuf0
+# window 3 prints "hello ring buffer" and blocks again (Ctrl-C)
 
-6. **Flush a Channel via Sysfs:**
-   ```bash
-   echo 1 | sudo tee /sys/class/ringbuf_class/ringbuf0/clear
-   ```
+# window 3 - module lifetime: an open device pins the module
+$ cat /dev/ringbuf0 &               # blocked reader holds the device
+# window 2
+$ sudo rmmod ringbuf_driver         # rmmod: ERROR: Module ringbuf_driver is in use
+$ kill %1                           # close the reader
+$ sudo rmmod ringbuf_driver         # now it unloads
+```
 
-7. **Unload Driver:**
-   ```bash
-   make unload
-   ```
+## Validation
 
----
+The test harness does not count syscalls, it verifies data. Every record carries
+its channel, producer id and sequence number; the consumer parses each record
+and fails the run on a gap, a duplicate, a reordering or a corrupted payload.
+Because writes are message-atomic, a reader asking for exactly one record always
+gets exactly one record - so a short read is itself a bug and is reported.
+
+| Section | What it covers |
+|---|---|
+| 1 | Error paths: `EAGAIN`, `EMSGSIZE`, `ENOTTY`, exact-fit and full-buffer boundaries, drop accounting |
+| 2 | `ioctl` semantics: `CLEAR` keeps counters, `RESET` zeroes them |
+| 3 | Integrity: 2 channels x 2 producers -> 1 blocking consumer, per-producer sequence checks, byte totals cross-checked against the driver |
+| 4 | `epoll`: `EPOLLIN\|EPOLLET` reader with verification, wakeup count, `EPOLLOUT` empty -> full -> cleared transitions |
+| 5 | Benchmark: timed 4 KiB record stream, MiB/s, CPU time, bytes per CPU-second, syscalls - all records still verified |
+| 6 | sysfs: telemetry snapshot, watermark bounds, `clear` semantics |
+
+Every phase runs under a watchdog that interrupts the workers with `SIGUSR1`
+and reports a failure instead of hanging. `--selftest` validates the verifier
+itself without the module, so CI catches a broken checker.
+
+Static gates on every push: build with `W=1`, harness with
+`-Wall -Wextra -Werror`, `sparse`, `checkpatch --strict -f`, self test.
+Runtime validation is local by design, because hosted CI runners cannot load
+modules - see [`docs/VALIDATION.md`](docs/VALIDATION.md) for what each check
+would catch, how to run KASAN/lockdep variants, and what is *not* covered.
+
+Latest measured numbers: [`docs/RESULTS.md`](docs/RESULTS.md), regenerated with
+`sudo ./benchmark.sh --bench-secs 5 && python3 tools/bench_report.py --write`.
+
+## Repository layout
+
+```
+ringbuf_driver.c        the driver (module lifecycle, data path, sysfs, ioctl)
+ringbuf_ioctl.h         UAPI header shared by the driver and user space
+user_test.c             validation harness (error paths, integrity, epoll, benchmark)
+benchmark.sh            end-to-end script: build, self test, load, run, dmesg, unload
+tools/bench_report.py   turns a run log into docs/RESULTS.md
+docs/DESIGN.md          design decisions and trade-offs
+docs/VALIDATION.md      what is checked, how, and what it does not prove
+Makefile                build, check, load, test, format targets
+.clang-format           kernel style, so "make format" matches checkpatch
+```
+
+## Limitations
+
+* Capacity is capped at 16 MiB per channel and must be a power of two; the ring
+  is a flat `kmalloc()` buffer, not vmalloc-backed pages.
+* No `mmap()` interface, no DMA, no zero-copy paths.
+* Concurrency is per channel: writers to the same channel are serialised by
+  design (that is what makes records atomic); scale comes from multiple
+  channels and message batching.
+* Numbers in `docs/RESULTS.md` come from one machine and are meant for
+  before/after comparisons, not as absolute claims.
 
 ## License
 
-GPL-2.0
+GPL-2.0. Kernel modules are derivative works of the kernel, and the driver uses
+GPL-only symbols; see [LICENSE](LICENSE).
