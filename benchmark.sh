@@ -51,9 +51,20 @@ $SUDO insmod "${MODULE}.ko"
 LOADED=1
 ls -l /dev/ringbuf[0-3]
 
+{ # run header, so a stored log is self describing
+	echo "# ringbuf driver validation run"
+	echo "date:        $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+	echo "kernel:      $(uname -r)"
+	echo "cpus:        $(nproc)"
+	if [ -r /proc/cpuinfo ]; then
+		awk -F: '/^model name/ { print "cpu:        " $2; exit }' \
+			/proc/cpuinfo
+	fi
+} | tee "$LOG"
+
 info "running validation harness"
 set +e
-"$HARNESS" "$@" 2>&1 | tee "$LOG"
+"$HARNESS" "$@" 2>&1 | tee -a "$LOG"
 HARNESS_STATUS=${PIPESTATUS[0]}
 set -e
 [ "$HARNESS_STATUS" -eq 0 ] || FAIL=1
