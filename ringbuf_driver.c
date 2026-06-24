@@ -159,8 +159,7 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 	if (!chan)
 		return -ENODEV;
 
-	if (mutex_lock_interruptible(&chan->lock))
-		return -ERESTARTSYS;
+	mutex_lock(&chan->lock);
 
 	if (chan->capacity)
 		util = (chan->count * 100) / chan->capacity;
@@ -208,8 +207,7 @@ static ssize_t clear_store(struct device *dev, struct device_attribute *attr,
 	if (val != 1)
 		return -EINVAL;
 
-	if (mutex_lock_interruptible(&chan->lock))
-		return -ERESTARTSYS;
+	mutex_lock(&chan->lock);
 
 	ringbuf_drop_data(chan);
 	mutex_unlock(&chan->lock);
@@ -230,8 +228,7 @@ static ssize_t watermark_show(struct device *dev, struct device_attribute *attr,
 	if (!chan)
 		return -ENODEV;
 
-	if (mutex_lock_interruptible(&chan->lock))
-		return -ERESTARTSYS;
+	mutex_lock(&chan->lock);
 
 	percent = chan->watermark_percent;
 	mutex_unlock(&chan->lock);
@@ -256,8 +253,7 @@ static ssize_t watermark_store(struct device *dev,
 	if (val < 1 || val > 99)
 		return -EINVAL;
 
-	if (mutex_lock_interruptible(&chan->lock))
-		return -ERESTARTSYS;
+	mutex_lock(&chan->lock);
 
 	chan->watermark_percent = val;
 	chan->watermark_bytes = ((u64)chan->capacity * val) / 100;
