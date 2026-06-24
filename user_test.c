@@ -58,6 +58,7 @@
 #define PHASE_TIMEOUT_SECS 30.0
 
 static atomic_bool g_shutdown;
+static atomic_bool g_interrupted;
 static atomic_bool g_watchdog_running;
 static atomic_bool g_watchdog_tripped;
 static atomic_uint g_records_ok;
@@ -182,8 +183,11 @@ static void wait_until_drained(int fd, unsigned int timeout_ms)
 
 static void handle_signal(int sig)
 {
-	(void)sig;
 	atomic_store(&g_shutdown, true);
+
+	/* SIGUSR1 only interrupts a blocking syscall; it is not an abort. */
+	if (sig != SIGUSR1)
+		atomic_store(&g_interrupted, true);
 }
 
 static void install_signal_handlers(void)
@@ -815,7 +819,14 @@ static void section_epoll(void)
 	/* EPOLLOUT readiness: empty -> writable, full -> not writable */
 	big = malloc(g_capacity);
 	if (big) {
+		int wfd;
+
 		memset(big, 'B', g_capacity);
+
+		ioctl(fd, RINGBUF_IOCTL_CLEAR);
+
+		/* Non-blocking fill: a non-empty channel cannot stall the test. */
+		wfd = open(path, O_WRONLY | O_NONBLOCK);
 
 		epfd = epoll_create1(0);
 		memset(&ev, 0, sizeof(ev));
@@ -827,7 +838,10 @@ static void section_epoll(void)
 		check(nfds == 1 && (events[0].events & EPOLLOUT),
 		      "EPOLLOUT reported while the channel has space");
 
-		xwrite(fd, big, g_capacity);
+		check(wfd >= 0 && xwrite(wfd, big, g_capacity) ==
+					  (ssize_t)g_capacity,
+		      "write(capacity) fills the channel for the EPOLLOUT test");
+
 		nfds = epoll_wait(epfd, events, 4, 200);
 		check(nfds == 0,
 		      "EPOLLOUT withdrawn while the channel is full");
@@ -837,6 +851,8 @@ static void section_epoll(void)
 		check(nfds == 1 && (events[0].events & EPOLLOUT),
 		      "EPOLLOUT re-reported after an ioctl CLEAR");
 
+		if (wfd >= 0)
+			close(wfd);
 		close(epfd);
 		free(big);
 	} else {
@@ -1106,6 +1122,7 @@ int main(int argc, char **argv)
 {
 	unsigned int bench_secs = DEFAULT_BENCH_SECS;
 	char path[32];
+	bool failed;
 	int fds[NUM_CHANNELS];
 	int i;
 	int ret = EXIT_SUCCESS;
@@ -1159,13 +1176,17 @@ int main(int argc, char **argv)
 
 	section_error_paths(BENCH_CHANNEL);
 	section_ioctl_semantics(BENCH_CHANNEL);
-	section_integrity();
-	section_epoll();
-	if (bench_secs)
-		section_benchmark(bench_secs);
-	else
-		printf("\n[5/6] Benchmark skipped (--bench-secs 0)\n");
-	section_sysfs();
+	if (atomic_load(&g_interrupted)) {
+		printf("\n[abort] interrupted, skipping the load sections\n");
+	} else {
+		section_integrity();
+		section_epoll();
+		if (bench_secs)
+			section_benchmark(bench_secs);
+		else
+			printf("\n[5/6] Benchmark skipped (--bench-secs 0)\n");
+		section_sysfs();
+	}
 
 	for (i = 0; i < NUM_CHANNELS; i++)
 		close(fds[i]);
@@ -1182,16 +1203,18 @@ int main(int argc, char **argv)
 	printf("  watchdog                            : %s\n",
 	       atomic_load(&g_watchdog_tripped) ? "TRIPPED (phase timeout)" :
 						  "clean");
+	printf("  interrupted                         : %s\n",
+	       atomic_load(&g_interrupted) ? "yes" : "no");
+
+	failed = g_checks_failed || atomic_load(&g_records_bad) ||
+		 atomic_load(&g_write_errors) ||
+		 atomic_load(&g_watchdog_tripped) ||
+		 atomic_load(&g_interrupted);
 	printf("  result                              : %s\n",
-	       (g_checks_failed || atomic_load(&g_records_bad) ||
-		atomic_load(&g_write_errors) ||
-		atomic_load(&g_watchdog_tripped)) ?
-		       "FAIL" :
-		       "PASS");
+	       failed ? "FAIL" : "PASS");
 	fflush(stdout);
 
-	if (g_checks_failed || atomic_load(&g_records_bad) ||
-	    atomic_load(&g_write_errors) || atomic_load(&g_watchdog_tripped))
+	if (failed)
 		ret = EXIT_FAILURE;
 
 	return ret;
