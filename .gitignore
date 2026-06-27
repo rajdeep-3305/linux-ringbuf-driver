@@ -20,3 +20,6 @@ user_test
 .serena/
 bench-output.txt
 *.log
+
+# Python tooling
+__pycache__/

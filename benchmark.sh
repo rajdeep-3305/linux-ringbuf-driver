@@ -17,11 +17,20 @@ LOADED=0
 
 info() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
+# A root build leaves root-owned artifacts behind, which breaks a later
+# unprivileged 'make'. Hand everything back to whoever invoked sudo.
+restore_ownership() {
+	[ -n "${SUDO_UID:-}" ] || return 0
+	find . -maxdepth 1 -type f -user 0 \
+		-exec chown "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" {} + 2>/dev/null || true
+}
+
 cleanup() {
 	if [ "$LOADED" -eq 1 ]; then
 		info "unloading $MODULE"
 		$SUDO rmmod "$MODULE" || true
 	fi
+	restore_ownership
 }
 trap cleanup EXIT
 
