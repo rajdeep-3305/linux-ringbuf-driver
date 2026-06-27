@@ -17,9 +17,9 @@ parts of the kernel that stream/telemetry drivers actually live in: wait queues,
 `poll()`, `copy_to_user()` on a faulting user buffer, an `ioctl` ABI that stays
 compatible between 32- and 64-bit user space, and module lifetime/refcounting.
 
-Device nodes are created by udev as `root:root 0660`; the commands below assume
-the demo runs as root (`sudo -i`), or make them accessible first with
-`sudo chmod 666 /dev/ringbuf[0-3]`.
+Device nodes are created by udev as `root:root`; the default mode on most
+systems is `0600`, so the demo below runs as root (`sudo -i`). To use another
+account instead, `sudo chmod 666 /dev/ringbuf[0-3]` or install a udev rule.
 
 ```console
 $ sudo make load                     # insmod + /dev/ringbuf[0-3]
@@ -149,7 +149,12 @@ gets exactly one record - so a short read is itself a bug and is reported.
 
 Every phase runs under a watchdog that interrupts the workers with `SIGUSR1`
 and reports a failure instead of hanging. `--selftest` validates the verifier
-itself without the module, so CI catches a broken checker.
+itself - record codec and sequence tracking - without the module, so CI catches
+a broken checker rather than a broken driver. It earned that on the first full
+run: the epoll reader expected a producer's first record to be sequence 1, so it
+reported its very first record as a gap even though all 4096 had arrived intact.
+The sequence bookkeeping now lives in one shared helper that `--selftest`
+covers.
 
 Static gates on every push: build with `W=1`, harness with
 `-Wall -Wextra -Werror`, `sparse`, `checkpatch --strict -f`, self test.
@@ -184,6 +189,11 @@ Makefile                build, check, load, test, format targets
   channels and message batching.
 * Numbers in `docs/RESULTS.md` come from one machine and are meant for
   before/after comparisons, not as absolute claims.
+* The module is unsigned, so a kernel with module signature enforcement logs
+  `module verification failed: ... tainting kernel` at load time. That is the
+  expected outcome for an out-of-tree build, not a driver bug: the module loads
+  and produces no other kernel output. Sign it (`scripts/sign-file`) if a demo
+  machine requires a clean log.
 
 ## License
 

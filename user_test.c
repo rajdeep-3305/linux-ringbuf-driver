@@ -133,6 +133,27 @@ static int record_parse(const char *rec, size_t size, int *chan, int *prod,
 	return 0;
 }
 
+/*
+ * Sequence verification. The first record of a producer must carry sequence
+ * 0 and every later one must follow its predecessor. A gap is reported once
+ * and the tracker resynchronises, so a single lost record does not produce a
+ * cascade of violations. Unsigned arithmetic also makes the wrap-around from
+ * 0xffffffff to 0 clean.
+ */
+struct seq_tracker {
+	unsigned int last;
+	bool seen;
+};
+
+static bool seq_track(struct seq_tracker *t, unsigned int seq)
+{
+	bool ok = t->seen ? seq == t->last + 1 : seq == 0;
+
+	t->seen = true;
+	t->last = seq;
+	return ok;
+}
+
 static int status_get(int fd, struct ringbuf_status *st)
 {
 	memset(st, 0, sizeof(*st));
@@ -348,8 +369,7 @@ struct consumer_arg {
 static void *verify_consumer_thread(void *arg)
 {
 	struct consumer_arg *ca = arg;
-	unsigned int last[MAX_PRODUCERS] = { 0 };
-	unsigned int seen = 0;
+	struct seq_tracker trackers[MAX_PRODUCERS] = { 0 };
 	char rec[BENCH_REC_SIZE + 1];
 	int fd;
 
@@ -387,15 +407,11 @@ static void *verify_consumer_thread(void *arg)
 			continue;
 		}
 
-		if (!(seen & (1u << prod))) {
-			seen |= 1u << prod;
-			if (seq != 0)
-				atomic_fetch_add(&g_records_bad, 1);
-		} else if (seq != last[prod] + 1) {
+		if (!seq_track(&trackers[prod], seq)) {
 			atomic_fetch_add(&g_records_bad, 1);
+			continue;
 		}
 
-		last[prod] = seq;
 		atomic_fetch_add(&g_records_ok, 1);
 	}
 
@@ -414,7 +430,7 @@ static void *epoll_reader_thread(void *arg)
 {
 	struct epoll_arg *ea = arg;
 	struct epoll_event ev, events[4];
-	unsigned int last = 0;
+	struct seq_tracker tracker = { 0 };
 	unsigned int wakeups = 0;
 	char rec[REC_SIZE + 1];
 	int epfd, fd;
@@ -491,9 +507,11 @@ static void *epoll_reader_thread(void *arg)
 					continue;
 				}
 
-				if (seq != last + 1)
+				if (!seq_track(&tracker, seq)) {
 					atomic_fetch_add(&g_records_bad, 1);
-				last = seq;
+					continue;
+				}
+
 				atomic_fetch_add(&g_records_ok, 1);
 			}
 		}
@@ -1070,7 +1088,7 @@ static void section_selftest(void)
 	int chan, prod;
 	unsigned int seq;
 
-	printf("[selftest] record codec\n");
+	printf("[selftest] record codec and sequence tracking\n");
 
 	record_init(rec, REC_SIZE, 1, 2, 7);
 	parsed = record_parse(rec, REC_SIZE, &chan, &prod, &seq) == 0 &&
@@ -1106,6 +1124,27 @@ static void section_selftest(void)
 
 	check(record_parse(small, sizeof(small), &chan, &prod, &seq) != 0,
 	      "undersized record is rejected");
+
+	{
+		struct seq_tracker t = { 0 };
+
+		check(seq_track(&t, 0),
+		      "the first record of a producer is sequence 0");
+		check(seq_track(&t, 1),
+		      "records that follow each other are accepted");
+		check(!seq_track(&t, 3), "a missing record is reported");
+		check(seq_track(&t, 4), "tracking resynchronises after a gap");
+
+		memset(&t, 0, sizeof(t));
+		check(!seq_track(&t, 1),
+		      "a producer that starts above sequence 0 is rejected");
+
+		memset(&t, 0, sizeof(t));
+		check(seq_track(&t, 0), "a fresh tracker starts at sequence 0");
+		t.last = 0xffffffffU;
+		check(seq_track(&t, 0),
+		      "sequence numbers wrap around without a false gap");
+	}
 }
 
 static void print_usage(const char *prog)

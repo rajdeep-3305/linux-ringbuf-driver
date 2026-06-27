@@ -12,15 +12,15 @@ run log by `tools/bench_report.py`.
 | Harness build | `make harness` | `-Wall -Wextra -Werror` clean user-space code |
 | Sparse (if installed) | `make C=1 modules` | No `__user` address-space or context annotation mistakes |
 | Style | `checkpatch.pl --strict -f` | Kernel coding style, SPDX, no obvious API misuse |
-| Record codec | `make selftest` | The verifier can detect corruption (runs without the module) |
+| Verifier self test | `make selftest` | The verifier itself: record codec (corruption, framing, truncation) and sequence tracking (gaps, wrong first sequence, wrap-around). Runs without the module or root |
 | Cursory | `make check` | All of the above in one go |
 
 Measured on the development machine (kernel 7.2.9-2-cachyos, clang 23, BTF
 enabled):
 
 ```
-ringbuf_driver.c   total: 0 errors, 2 warnings, 0 checks, 678 lines checked
-user_test.c        total: 0 errors, 0 warnings, 0 checks, 1198 lines checked
+ringbuf_driver.c   total: 0 errors, 2 warnings, 0 checks, 674 lines checked
+user_test.c        total: 0 errors, 0 warnings, 0 checks, 1260 lines checked
 ringbuf_ioctl.h    total: 0 errors, 0 warnings, 0 checks, 70 lines checked
 ```
 
@@ -53,6 +53,14 @@ Every phase runs under a watchdog. If a phase overruns its budget the workers
 receive `SIGUSR1`, blocking syscalls return `-EINTR` (the driver's waits are
 interruptible), and the run is reported as failed: a hung demo is turned into a
 visible failure. Non-root runs skip the two sysfs write checks and say so.
+
+The self test earns its place. On the first full run the harness reported one
+integrity violation in the epoll phase while all 4096 records passed their
+payload checks: the epoll reader expected the first record of a producer to be
+sequence 1, so its very first record (sequence 0) looked like a gap. The driver
+was correct and the checker was wrong, which is exactly the failure mode a
+"count the syscalls" test would have missed. Sequence tracking now lives in one
+helper used by both readers, and `--selftest` covers the case that was broken.
 
 ```console
 $ sudo ./benchmark.sh            # build, self test, load, run, dmesg, unload
