@@ -18,7 +18,7 @@ user_test
 
 # Tooling and run artefacts
 .serena/
-bench-output.txt
+bench-output*.txt
 *.log
 
 # Python tooling

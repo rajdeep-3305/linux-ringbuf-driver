@@ -4,7 +4,10 @@
 # End-to-end validation of the ringbuf driver:
 #   build -> self test -> load -> harness -> sysfs -> dmesg -> unload
 #
-# Usage: sudo ./benchmark.sh [--records N] [--bench-secs N]
+# Usage: sudo ./benchmark.sh [--log FILE] [harness options]
+#   --log FILE            write the run log to FILE (default: bench-output.txt)
+#   --records N           records per producer in the integrity phase
+#   --bench-secs N        length of the throughput window, in seconds
 # Exit status: 0 if the harness reports PASS, 1 otherwise.
 
 set -euo pipefail
@@ -14,6 +17,20 @@ HARNESS=./user_test
 LOG=bench-output.txt
 FAIL=0
 LOADED=0
+ARGS=()
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--log)
+		[ $# -ge 2 ] || { echo "error: --log needs a file name" >&2; exit 1; }
+		LOG=$2
+		shift 2
+		continue
+		;;
+	esac
+	ARGS+=("$1")
+	shift
+done
 
 info() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 
@@ -23,6 +40,8 @@ restore_ownership() {
 	[ -n "${SUDO_UID:-}" ] || return 0
 	find . -maxdepth 1 -type f -user 0 \
 		-exec chown "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" {} + 2>/dev/null || true
+	[ -f "$LOG" ] &&
+		chown "$SUDO_UID:${SUDO_GID:-$SUDO_UID}" "$LOG" 2>/dev/null || true
 }
 
 cleanup() {
@@ -73,7 +92,7 @@ ls -l /dev/ringbuf[0-3]
 
 info "running validation harness"
 set +e
-"$HARNESS" "$@" 2>&1 | tee -a "$LOG"
+"$HARNESS" "${ARGS[@]}" 2>&1 | tee -a "$LOG"
 HARNESS_STATUS=${PIPESTATUS[0]}
 set -e
 [ "$HARNESS_STATUS" -eq 0 ] || FAIL=1
