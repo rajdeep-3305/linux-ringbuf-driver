@@ -664,8 +664,13 @@ static void section_ioctl_semantics(int channel)
 		record_init(rec, sizeof(rec), channel, 0, i);
 		xwrite(fd, rec, sizeof(rec));
 	}
-	(void)read(fd, rec, sizeof(rec));
-	(void)read(fd, rec, sizeof(rec));
+
+	for (i = 0; i < 2; i++) {
+		ssize_t got = read(fd, rec, sizeof(rec));
+
+		check(got == (ssize_t)sizeof(rec),
+		      "read back a whole record before CLEAR");
+	}
 
 	st = status_or_die(fd);
 	counters_ok = st.count == 2 * REC_SIZE &&
