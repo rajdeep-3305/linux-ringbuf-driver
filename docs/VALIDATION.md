@@ -65,6 +65,7 @@ helper used by both readers, and `--selftest` covers the case that was broken.
 ```console
 $ sudo ./benchmark.sh            # build, self test, load, run, dmesg, unload
 $ sudo ./benchmark.sh --records 5000 --bench-secs 10
+$ sudo ./benchmark.sh --log run2.txt    # keep several runs side by side
 $ ./user_test --selftest         # no root, no module
 ```
 

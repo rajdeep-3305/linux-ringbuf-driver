@@ -162,8 +162,14 @@ Runtime validation is local by design, because hosted CI runners cannot load
 modules - see [`docs/VALIDATION.md`](docs/VALIDATION.md) for what each check
 would catch, how to run KASAN/lockdep variants, and what is *not* covered.
 
-Latest measured numbers: [`docs/RESULTS.md`](docs/RESULTS.md), regenerated with
-`sudo ./benchmark.sh --bench-secs 5 && python3 tools/bench_report.py --write`.
+Latest measured numbers: [`docs/RESULTS.md`](docs/RESULTS.md), including a
+repeatability table across three runs (969-993 MiB/s, 2.4% spread, no integrity
+violations in any run). Regenerate it with:
+
+```console
+$ sudo ./benchmark.sh --bench-secs 5 --log bench-output-1.txt   # and -2, -3, ...
+$ python3 tools/bench_report.py --write
+```
 
 ## Repository layout
 
@@ -172,7 +178,7 @@ ringbuf_driver.c        the driver (module lifecycle, data path, sysfs, ioctl)
 ringbuf_ioctl.h         UAPI header shared by the driver and user space
 user_test.c             validation harness (error paths, integrity, epoll, benchmark)
 benchmark.sh            end-to-end script: build, self test, load, run, dmesg, unload
-tools/bench_report.py   turns a run log into docs/RESULTS.md
+tools/bench_report.py   turns run logs into docs/RESULTS.md (repeatability table)
 docs/DESIGN.md          design decisions and trade-offs
 docs/VALIDATION.md      what is checked, how, and what it does not prove
 Makefile                build, check, load, test, format targets
