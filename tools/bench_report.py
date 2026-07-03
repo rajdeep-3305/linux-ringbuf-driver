@@ -36,6 +36,7 @@ ENVIRONMENT = [
     ("Kernel", r"^kernel:\s+(\S+)"),
     ("CPUs", r"^cpus:\s+(\d+)"),
     ("CPU", r"^cpu:\s+(.+)$"),
+    ("Commit", r"^commit:\s+(\S+)"),
     ("Channel capacity", r"capacity:\s+(\d+) bytes, watermark:\s+(\d+)%"),
 ]
 
@@ -102,6 +103,15 @@ def runs_table(runs):
 
 def throughput_spread(runs):
     """Worst case spread across runs, so a single number is not read as a constant."""
+    environment_patterns = [pattern for _, pattern in ENVIRONMENT[1:6]]
+    signatures = {
+        tuple(search(pattern, text, default=None) for pattern in environment_patterns)
+        for _, text in runs
+    }
+    if len(signatures) > 1:
+        return ("\nRepeatability spread was not calculated because the logs do not "
+                "describe the same kernel, CPU, commit and channel capacity.\n")
+
     values = []
     for _, text in runs:
         value = search(r"write throughput\s+: ([0-9.]+) MiB/s", text, default=None)
@@ -125,15 +135,16 @@ def render(runs):
     text = runs[0][1]
     sources = [name for name, _ in runs]
 
-    capacity = search(ENVIRONMENT[4][1], text)
-    watermark = search(ENVIRONMENT[4][1], text, 2)
+    capacity = search(ENVIRONMENT[5][1], text)
+    watermark = search(ENVIRONMENT[5][1], text, 2)
 
     env_rows = [
         (ENVIRONMENT[0][0], search(ENVIRONMENT[0][1], text)),
         (ENVIRONMENT[1][0], search(ENVIRONMENT[1][1], text)),
         (ENVIRONMENT[2][0], search(ENVIRONMENT[2][1], text)),
         (ENVIRONMENT[3][0], search(ENVIRONMENT[3][1], text)),
-        (ENVIRONMENT[4][0], "{} bytes ({}% high-watermark)".format(
+        (ENVIRONMENT[4][0], search(ENVIRONMENT[4][1], text)),
+        (ENVIRONMENT[5][0], "{} bytes ({}% high-watermark)".format(
             capacity, watermark)),
     ]
 

@@ -84,6 +84,9 @@ ls -l /dev/ringbuf[0-3]
 	echo "date:        $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	echo "kernel:      $(uname -r)"
 	echo "cpus:        $(nproc)"
+	if git rev-parse --short HEAD >/dev/null 2>&1; then
+		echo "commit:      $(git rev-parse --short HEAD)"
+	fi
 	if [ -r /proc/cpuinfo ]; then
 		awk -F: '/^model name/ { print "cpu:        " $2; exit }' \
 			/proc/cpuinfo

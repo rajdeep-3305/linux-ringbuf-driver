@@ -48,7 +48,7 @@ jobs:
           echo "building against: $(cat "$KDIR/Makefile" | head -n5 | grep -m1 VERSION || true) $KDIR"
 
       - name: Build module (W=1)
-        run: make KDIR="$KDIR" modules
+        run: make KDIR="$KDIR" W=1 modules
 
       - name: Build harness (-Wall -Wextra -Werror)
         run: make harness

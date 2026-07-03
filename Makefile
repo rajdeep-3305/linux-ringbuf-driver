@@ -37,29 +37,46 @@ CHECKPATCH	?= $(firstword $(wildcard $(KDIR)/scripts/checkpatch.pl \
 		   /usr/src/linux*/scripts/checkpatch.pl \
 		   /usr/src/*/scripts/checkpatch.pl))
 
-.PHONY: all modules harness check selftest load unload test format clean
+.PHONY: all modules harness check check-kdir check-module check-style \
+	selftest load unload test format clean
 
 all: modules harness
 
-modules:
+modules: check-kdir
 	$(MAKE) -C $(KDIR) M=$(PWD) $(KBUILD_ARGS) modules
+
+check-kdir:
+	@if [ ! -d "$(KDIR)" ]; then \
+		echo "error: kernel build directory not found: $(KDIR)" >&2; \
+		echo "hint: install matching kernel headers or pass KDIR=/path/to/build" >&2; \
+		exit 1; \
+	fi
 
 harness: $(HARNESS)
 
 $(HARNESS): user_test.c ringbuf_ioctl.h
 	$(HARNESS_CC) $(CFLAGS_HARNESS) user_test.c -o $@
 
-check: harness
+check: harness check-module check-style
+
+check-module:
+	@if [ ! -d "$(KDIR)" ]; then \
+		echo "== module checks skipped: kernel build directory not found: $(KDIR) =="; \
+		echo "   install matching headers or pass KDIR=/path/to/build to enable them"; \
+	else \
+		echo "== module: W=1 =="; \
+		$(MAKE) -C $(KDIR) M=$(PWD) $(KBUILD_ARGS) W=1 modules; \
+		if command -v sparse >/dev/null 2>&1; then \
+			echo "== module: sparse (C=1) =="; \
+			$(MAKE) -C $(KDIR) M=$(PWD) $(KBUILD_ARGS) C=1 modules; \
+		else \
+			echo "== sparse not installed, skipping =="; \
+		fi; \
+	fi
+
+check-style:
 	@echo "== harness: -Wall -Wextra -Werror =="
 	$(HARNESS_CC) $(CFLAGS_HARNESS) -fsyntax-only user_test.c
-	@echo "== module: W=1 =="
-	$(MAKE) -C $(KDIR) M=$(PWD) $(KBUILD_ARGS) W=1 modules
-	@if command -v sparse >/dev/null 2>&1; then \
-		echo "== module: sparse (C=1) =="; \
-		$(MAKE) -C $(KDIR) M=$(PWD) $(KBUILD_ARGS) C=1 modules; \
-	else \
-		echo "== sparse not installed, skipping =="; \
-	fi
 	@if [ -f "$(CHECKPATCH)" ]; then \
 		echo "== checkpatch --strict (file mode) =="; \
 		for f in ringbuf_driver.c user_test.c ringbuf_ioctl.h; do \

@@ -13,7 +13,7 @@ run log by `tools/bench_report.py`.
 | Sparse (if installed) | `make C=1 modules` | No `__user` address-space or context annotation mistakes |
 | Style | `checkpatch.pl --strict -f` | Kernel coding style, SPDX, no obvious API misuse |
 | Verifier self test | `make selftest` | The verifier itself: record codec (corruption, framing, truncation) and sequence tracking (gaps, wrong first sequence, wrap-around). Runs without the module or root |
-| Cursory | `make check` | All of the above in one go |
+| Cursory | `make check` | All available static checks in one go; module checks are explicitly skipped when matching headers are unavailable |
 
 Measured on the development machine (kernel 7.2.9-2-cachyos, clang 23, BTF
 enabled):
@@ -44,10 +44,10 @@ producer and sequence number, and verifies every single one on the read side.
 |---|---|---|
 | 1. Error paths | `EAGAIN` on empty read, `EMSGSIZE` above capacity, `ENOTTY` for bad commands/direction/payload size, exact-fit boundary, drop accounting | Wrong errno contracts, off-by-one capacity handling, silently swallowed errors |
 | 2. ioctl semantics | `CLEAR` keeps counters, `RESET` zeroes them | Control calls that destroy telemetry, or that fail to flush |
-| 3. Integrity | 2 channels x 2 producers -> 1 blocking consumer, per-producer sequence check, byte totals cross-checked against the driver counters | Dropped, duplicated, reordered or torn records; index arithmetic bugs at the wrap boundary; lost wakeups |
+| 3. Integrity | Independent-channel boundary check, then 2 channels x 2 producers -> 1 blocking consumer, per-producer sequence check, byte totals cross-checked against the driver counters | Cross-channel interference, dropped, duplicated, reordered or torn records; index arithmetic bugs at the wrap boundary; lost wakeups |
 | 4. epoll | `EPOLLIN\|EPOLLET` reader verifying every record, wakeup count, `EPOLLOUT` transitions empty -> full -> cleared | Missing/extra wakeups, readiness that does not follow the data, control paths that do not wake waiters |
 | 5. Benchmark | Timed 4 KiB stream, wall clock + `getrusage`, MiB/s, bytes per CPU-second, syscall count, all records verified | Performance regressions and, more importantly, data corruption under load |
-| 6. sysfs | Telemetry snapshot, watermark bounds (`0`, `100`, non-numeric all rejected), `clear` semantics | Validation gaps on the control interface |
+| 6. sysfs | Telemetry snapshot, watermark bounds (`0`, `100`, non-numeric all rejected), current-data watermark recomputation, `clear` semantics | Validation gaps on the control interface |
 
 Every phase runs under a watchdog. If a phase overruns its budget the workers
 receive `SIGUSR1`, blocking syscalls return `-EINTR` (the driver's waits are
@@ -98,6 +98,8 @@ full output in `bench-output.txt` (git-ignored).
   single-process and uses a handful of threads.
 * Only one kernel version is exercised by default in CI; the compatibility shim
   exists precisely because other versions are not covered by tests.
+* The driver is a byte stream. The harness uses fixed-size framed records, but
+  it does not test arbitrary application read/write-size combinations.
 
 ## 5. Reporting results
 

@@ -257,7 +257,7 @@ static ssize_t watermark_store(struct device *dev,
 
 	chan->watermark_percent = val;
 	chan->watermark_bytes = ((u64)chan->capacity * val) / 100;
-	chan->high_watermark_hit = 0;
+	chan->high_watermark_hit = chan->count >= chan->watermark_bytes;
 	mutex_unlock(&chan->lock);
 
 	pr_info("ringbuf%d: watermark threshold set to %u%%\n", chan->id, val);
@@ -634,8 +634,10 @@ static int __init ringbuf_init(void)
 
 err_channels:
 	for (i = 0; i < NUM_CHANNELS; i++) {
-		if (g_channels[i].device_node)
+		if (g_channels[i].device_node) {
 			device_destroy(g_class, MKDEV(MAJOR(g_dev_base), i));
+			g_channels[i].device_node = NULL;
+		}
 		kfree(g_channels[i].buffer);
 		g_channels[i].buffer = NULL;
 	}
@@ -654,6 +656,7 @@ static void __exit ringbuf_exit(void)
 
 	for (i = 0; i < NUM_CHANNELS; i++) {
 		device_destroy(g_class, MKDEV(MAJOR(g_dev_base), i));
+		g_channels[i].device_node = NULL;
 		kfree(g_channels[i].buffer);
 		g_channels[i].buffer = NULL;
 	}

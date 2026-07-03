@@ -45,16 +45,18 @@ batching (4 KiB records), not from parallel access. Alternatives considered:
 readers. A single queue would wake threads whose condition cannot have become
 true, and with several producers on one channel that is pure overhead.
 
-**Message-atomic writes.** A `write()` either buffers all `count` bytes or
+**Whole-write admission.** A `write()` either buffers all `count` bytes or
 returns an error: `-EMSGSIZE` when the message can never fit (`count >
 capacity`), `-EAGAIN` when it does not fit *right now* and the caller asked for
-non-blocking I/O, or a blocking wait otherwise. Two consequences that the test
-harness relies on:
+non-blocking I/O, or a blocking wait otherwise. The ring stores bytes, not
+record metadata. A later `read()` may therefore return any number of currently
+buffered bytes up to the requested size; applications that use records must
+provide framing and choose compatible read sizes.
 
-1. User space never has to reassemble partial records.
-2. Because every write is a whole number of records and reads only ever consume
-   whole records, `count` is always a multiple of the record size, so a reader
-   asking for exactly one record always gets exactly one record.
+The validation harness deliberately uses fixed-size records and reads each one
+with the same size. That verifies that the byte stream preserves ordering and
+payload integrity under concurrent access; it does not turn the driver into a
+general message queue.
 
 **Wait, then re-check under the lock.** The blocking paths loop:
 
@@ -90,10 +92,10 @@ the high-watermark test: the percentage is converted to a byte threshold once
 evaluating `(count * 100) / capacity` on every record.
 
 **Watermark flag is latched.** `high_watermark_hit` is set the first time the
-channel crosses the threshold and stays set until the buffer is cleared or the
-watermark is changed. It is a "has this ever happened since the last reset"
-indicator, which is what a latency investigation wants; the current utilisation
-is available from `count` anyway.
+channel reaches the threshold and stays set until the buffer is cleared or the
+watermark is changed. When the watermark is changed, the flag is immediately
+recomputed from the current byte count, so status cannot temporarily disagree
+with the newly selected threshold.
 
 ## Control surface
 

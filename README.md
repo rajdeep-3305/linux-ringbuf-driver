@@ -70,9 +70,10 @@ High Watermark Hit:  NO
 
 Highlights, with the reasoning in [`docs/DESIGN.md`](docs/DESIGN.md):
 
-* **Message-atomic writes.** A `write()` either buffers the whole message or
-  fails: `-EMSGSIZE` if it can never fit, `-EAGAIN`/blocking wait if it does not
-  fit right now. Records are never torn, and readers never see half a record.
+* **Whole-write admission.** A `write()` either copies all of its bytes into the
+  ring or fails: `-EMSGSIZE` if it can never fit, `-EAGAIN`/blocking wait if it
+  does not fit right now. The device is still a byte stream: it does not store
+  record boundaries, so callers that need records must use a framing protocol.
 * **No spurious "EOF".** Blocking reads re-check the buffer under the lock after
   a wakeup, so a racing reader can never observe an empty channel and return 0
   bytes (`read(2)` would interpret that as end of file).
@@ -132,17 +133,18 @@ $ sudo rmmod ringbuf_driver         # now it unloads
 
 ## Validation
 
-The test harness does not count syscalls, it verifies data. Every record carries
-its channel, producer id and sequence number; the consumer parses each record
-and fails the run on a gap, a duplicate, a reordering or a corrupted payload.
-Because writes are message-atomic, a reader asking for exactly one record always
-gets exactly one record - so a short read is itself a bug and is reported.
+The test harness does not count syscalls, it verifies data. Every fixed-size test
+record carries its channel, producer id and sequence number; the consumer parses
+each record and fails the run on a gap, a duplicate, a reordering or a corrupted
+payload. The harness always reads using the same fixed record size that it used
+for writes. The driver itself is a byte stream, so applications using different
+read sizes must provide their own framing.
 
 | Section | What it covers |
 |---|---|
 | 1 | Error paths: `EAGAIN`, `EMSGSIZE`, `ENOTTY`, exact-fit and full-buffer boundaries, drop accounting |
 | 2 | `ioctl` semantics: `CLEAR` keeps counters, `RESET` zeroes them |
-| 3 | Integrity: 2 channels x 2 producers -> 1 blocking consumer, per-producer sequence checks, byte totals cross-checked against the driver |
+| 3 | Integrity: independent-channel boundary check, then 2 channels x 2 producers -> 1 blocking consumer, per-producer sequence checks, byte totals cross-checked against the driver |
 | 4 | `epoll`: `EPOLLIN\|EPOLLET` reader with verification, wakeup count, `EPOLLOUT` empty -> full -> cleared transitions |
 | 5 | Benchmark: timed 4 KiB record stream, MiB/s, CPU time, bytes per CPU-second, syscalls - all records still verified |
 | 6 | sysfs: telemetry snapshot, watermark bounds, `clear` semantics |
@@ -157,7 +159,9 @@ The sequence bookkeeping now lives in one shared helper that `--selftest`
 covers.
 
 Static gates on every push: build with `W=1`, harness with
-`-Wall -Wextra -Werror`, `sparse`, `checkpatch --strict -f`, self test.
+`-Wall -Wextra -Werror`, `sparse`, checkpatch reporting, and the self test.
+When matching kernel headers are unavailable, `make check` still runs the
+user-space checks and clearly reports that module checks were skipped.
 Runtime validation is local by design, because hosted CI runners cannot load
 modules - see [`docs/VALIDATION.md`](docs/VALIDATION.md) for what each check
 would catch, how to run KASAN/lockdep variants, and what is *not* covered.
