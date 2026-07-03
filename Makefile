@@ -14,8 +14,15 @@
 obj-m += ringbuf_driver.o
 
 HARNESS		:= user_test
-KDIR		?= /lib/modules/$(shell uname -r)/build
+KERNEL_RELEASE	:= $(shell uname -r)
+KDIR		?= $(firstword $(wildcard \
+			/lib/modules/$(KERNEL_RELEASE)/build \
+			/usr/lib/modules/$(KERNEL_RELEASE)/build))
 PWD		:= $(shell pwd)
+
+ifeq ($(strip $(KDIR)),)
+KDIR		:= /lib/modules/$(KERNEL_RELEASE)/build
+endif
 
 HARNESS_CC	?= cc
 CFLAGS_HARNESS	:= -Wall -Wextra -Werror -O2 -pthread
@@ -99,7 +106,7 @@ unload:
 	@if lsmod | grep -q '^ringbuf_driver'; then sudo rmmod ringbuf_driver; fi
 
 test: all
-	sudo ./benchmark.sh
+	sudo env KDIR="$(KDIR)" ./benchmark.sh
 
 format:
 	clang-format -i ringbuf_driver.c ringbuf_ioctl.h user_test.c
