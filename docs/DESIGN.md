@@ -10,8 +10,8 @@ specific function.
   user space                     kernel space
   ----------                     ------------
   open("/dev/ringbufN")  ---->   ringbuf_open()      minor -> &g_channels[N]
-  write(2 KiB record)    ---->   ringbuf_write()     copy_from_user, one shot
-  read(2 KiB record)     ---->   ringbuf_read()      copy_to_user, tail advance
+  write(N-byte record)   ---->   ringbuf_write()     copy_from_user, one shot
+  read(N-byte chunk)     ---->   ringbuf_read()      copy_to_user, tail advance
   poll/epoll             ---->   ringbuf_poll()      READ_ONCE(count)
   ioctl(CLEAR/RESET/..)  ---->   ringbuf_ioctl()     validated command
   /sys/class/ringbuf_class/ringbufN/{stats,watermark,clear}
@@ -19,9 +19,9 @@ specific function.
   struct ringbuf_channel
   +-------------------------------+      +---------------------------------+
   | buffer[capacity] (power of 2) |      | head   -> next write index      |
-  | count = bytes buffered        |      | tail   -> next read index       |
-  | mask  = capacity - 1          |      | count  = head - tail (mod 2^n)  |
-  | lock, read_queue, write_queue |      | watermark_bytes (precomputed)   |
+  | mask  = capacity - 1          |      | tail   -> next read index       |
+  | lock, read_queue, write_queue |      | count  = bytes currently held   |
+  | watermark_bytes (precomputed) |      |                                 |
   +-------------------------------+      +---------------------------------+
 ```
 

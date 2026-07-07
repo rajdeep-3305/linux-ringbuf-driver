@@ -59,7 +59,7 @@ MODULE_PARM_DESC(debug_log, "Enable verbose debug logging");
  * @dropped_msgs: number of write attempts refused for lack of space
  * @watermark_percent: configured high-watermark threshold (1..99)
  * @watermark_bytes: precomputed trigger threshold in bytes
- * @high_watermark_hit: latched flag set while the channel is above it
+ * @high_watermark_hit: latched flag, set once the channel reaches the watermark
  * @lock: serialises the data path; sleepable because copy_*_user() may fault
  * @read_queue: waiters for "data available"
  * @write_queue: waiters for "space available"
@@ -388,11 +388,11 @@ static ssize_t ringbuf_read(struct file *filp, char __user *ubuf, size_t count,
 }
 
 /*
- * Writes are message-atomic: a write either copies all of count, or it fails
+ * Writes are all-or-nothing: a write either copies all of count, or it fails
  * with -EMSGSIZE (never fits) or -EAGAIN / blocking wait (no room right now).
- * User space therefore never has to reassemble partial records, and as reads
- * only ever consume complete records, a read of exactly one record size always
- * returns one whole record.
+ * Reads are a byte stream: read() returns up to count buffered bytes, so it
+ * may perform a short transfer and does not preserve write boundaries. Callers
+ * that use records must frame them and read whole records themselves.
  */
 static ssize_t ringbuf_write(struct file *filp, const char __user *ubuf,
 			     size_t count, loff_t *f_pos)
