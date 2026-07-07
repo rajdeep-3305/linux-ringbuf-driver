@@ -94,8 +94,11 @@ ls -l /dev/ringbuf[0-3]
 } | tee "$LOG"
 
 info "running validation harness"
+# Device nodes are root-only by default, so the harness and the sysfs
+# mutation below need the same privileges as insmod even when the script
+# itself was started by a user with passwordless sudo.
 set +e
-"$HARNESS" "${ARGS[@]}" 2>&1 | tee -a "$LOG"
+$SUDO "$HARNESS" "${ARGS[@]}" 2>&1 | tee -a "$LOG"
 HARNESS_STATUS=${PIPESTATUS[0]}
 set -e
 [ "$HARNESS_STATUS" -eq 0 ] || FAIL=1
@@ -104,7 +107,7 @@ info "sysfs sample (channel 0)"
 cat /sys/class/ringbuf_class/ringbuf0/stats
 
 info "rejecting invalid sysfs input (expected to fail)"
-if echo 0 > /sys/class/ringbuf_class/ringbuf0/watermark 2>/dev/null; then
+if $SUDO sh -c 'echo 0 > /sys/class/ringbuf_class/ringbuf0/watermark' 2>/dev/null; then
 	echo "error: watermark accepted an out-of-range value" >&2
 	FAIL=1
 else
