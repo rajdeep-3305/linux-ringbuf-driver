@@ -19,8 +19,8 @@ Measured on the development machine (kernel 7.2.9-2-cachyos, clang 23, BTF
 enabled):
 
 ```
-ringbuf_driver.c   total: 0 errors, 2 warnings, 0 checks, 674 lines checked
-user_test.c        total: 0 errors, 0 warnings, 0 checks, 1260 lines checked
+ringbuf_driver.c   total: 0 errors, 2 warnings, 0 checks, 677 lines checked
+user_test.c        total: 0 errors, 0 warnings, 1 checks, 1556 lines checked
 ringbuf_ioctl.h    total: 0 errors, 0 warnings, 0 checks, 70 lines checked
 ```
 
