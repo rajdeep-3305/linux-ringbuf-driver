@@ -481,6 +481,10 @@ static long ringbuf_ioctl(struct file *filp, unsigned int cmd,
 	switch (cmd) {
 	case RINGBUF_IOCTL_CLEAR:
 	case RINGBUF_IOCTL_RESET:
+		/* Never let a read-only descriptor discard shared data. */
+		if (!(filp->f_mode & FMODE_WRITE))
+			return -EBADF;
+
 		if (mutex_lock_interruptible(&chan->lock))
 			return -ERESTARTSYS;
 

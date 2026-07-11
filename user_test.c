@@ -628,6 +628,29 @@ static void section_error_paths(int channel)
 	st = status_or_die(nbfd);
 	g_capacity = st.capacity;
 
+	/* A read-only descriptor may observe status but not destroy data. */
+	{
+		int rofd = open(path, O_RDONLY | O_NONBLOCK);
+
+		if (rofd < 0) {
+			check(false, "open(device, O_RDONLY)");
+		} else {
+			errno = 0;
+			n = ioctl(rofd, RINGBUF_IOCTL_CLEAR, 0);
+			check(n < 0 && errno == EBADF,
+			      "CLEAR on a read-only fd fails with EBADF");
+
+			errno = 0;
+			n = ioctl(rofd, RINGBUF_IOCTL_RESET, 0);
+			check(n < 0 && errno == EBADF,
+			      "RESET on a read-only fd fails with EBADF");
+
+			check(status_get(rofd, &st) == 0,
+			      "GET_STATUS still works on a read-only fd");
+			close(rofd);
+		}
+	}
+
 	printf("  capacity: %lu bytes, watermark: %u%%\n", g_capacity,
 	       st.watermark_percent);
 	check(st.channel_id == channel, "status reports the right channel");

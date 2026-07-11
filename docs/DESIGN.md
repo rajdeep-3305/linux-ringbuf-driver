@@ -102,8 +102,9 @@ with the newly selected threshold.
 **`CLEAR` versus `RESET`.** `CLEAR` drops buffered data and re-arms the
 watermark flag but keeps the lifetime counters, so an operator can empty a
 stuck channel without losing the evidence. `RESET` does everything `CLEAR` does
-and zeroes the counters as well. The sysfs `clear` node has `CLEAR` semantics;
-`stats` shows both the data and the counters.
+and zeroes the counters as well. Both are control operations on shared channel
+state, so a descriptor opened read-only gets `-EBADF`. The sysfs `clear` node
+has `CLEAR` semantics; `stats` shows both the data and the counters.
 
 **Validated ioctl ABI.** The handler checks `_IOC_TYPE`, `_IOC_NR`, `_IOC_DIR`
 and `_IOC_SIZE` before touching anything and answers `-ENOTTY` for anything it
