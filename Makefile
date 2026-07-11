@@ -5,7 +5,7 @@
 #   make            - build the module and the user space harness
 #   make check      - static analysis (checkpatch, sparse, W=1, harness -Werror)
 #   make selftest   - run the device-free record codec tests (no root needed)
-#   make load       - insert the module and create /dev/ringbuf[0-3]
+#   make load       - insert the already built module
 #   make unload     - remove the module
 #   make test       - full end-to-end validation (needs root)
 #   make format     - reformat the sources with the kernel .clang-format
@@ -98,7 +98,11 @@ check-style:
 selftest: harness
 	./$(HARNESS) --selftest
 
-load: modules
+load:
+	@if [ ! -f ringbuf_driver.ko ]; then \
+		echo "error: ringbuf_driver.ko is missing; run 'make' first" >&2; \
+		exit 1; \
+	fi
 	sudo insmod ringbuf_driver.ko
 	@ls -l /dev/ringbuf0 /dev/ringbuf1 /dev/ringbuf2 /dev/ringbuf3
 

@@ -22,7 +22,7 @@ systems is `0600`, so the demo below runs as root (`sudo -i`). To use another
 account instead, `sudo chmod 666 /dev/ringbuf[0-3]` or install a udev rule.
 
 ```console
-$ sudo make load                     # insmod + /dev/ringbuf[0-3]
+$ make && sudo make load             # build + insmod, /dev/ringbuf[0-3]
 $ echo "hello" > /dev/ringbuf0       # 6-byte message, buffered
 $ dd if=/dev/ringbuf0 bs=6 count=1   # read it back: "hello"
 $ cat /sys/class/ringbuf_class/ringbuf0/stats
@@ -98,7 +98,7 @@ kernel source tree), `make`, a C compiler, and root to load modules.
 $ make                # build the module and the harness
 $ make selftest       # record codec tests, no module and no root needed
 $ make check          # W=1, checkpatch --strict, -Wextra -Werror (+ sparse if installed)
-$ sudo make load      # insmod, creates /dev/ringbuf[0-3]
+$ sudo make load      # insmod only, creates /dev/ringbuf[0-3]
 $ sudo make test      # full validation suite (integrity, epoll, benchmark)
 $ sudo make unload
 ```
@@ -111,7 +111,7 @@ automatically and the module is built with `LLVM=1`; override with
 
 ```console
 # window 1
-$ sudo make load && dmesg | tail -n 6
+$ make && sudo make load && dmesg | tail -n 6
 
 # window 2 - the full gate: error paths, ioctl semantics, 2 channels x
 # 2 producers with sequence verification, epoll, benchmark, sysfs
