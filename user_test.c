@@ -112,7 +112,7 @@ static void record_init(char *rec, size_t size, int chan, int prod,
 	if (size < 2)
 		return;
 
-	written = snprintf(rec, size, "CH%d P%d SEQ%08u", chan, prod, seq);
+	written = snprintf(rec, size, "CH%d P%d SEQ%010u", chan, prod, seq);
 	if (written < 0)
 		return;
 	i = (size_t)written;
@@ -141,7 +141,7 @@ static int record_parse(const char *rec, size_t size, int *chan, int *prod,
 
 	memcpy(header, rec, header_len);
 	header[header_len] = '\0';
-	if (sscanf(header, "CH%d P%d SEQ%08u%n", chan, prod, seq,
+	if (sscanf(header, "CH%d P%d SEQ%010u%n", chan, prod, seq,
 		   &consumed) != 3 || (size_t)consumed != header_len)
 		return -1;
 
@@ -1407,6 +1407,16 @@ static void section_selftest(void)
 	parsed = record_parse(rec, REC_SIZE, &chan, &prod, &seq) == 0 &&
 		 chan == 0 && prod == 0 && seq == 12345678U;
 	check(parsed, "sequence numbers survive the fixed-width field");
+
+	record_init(rec, REC_SIZE, 0, 0, 100000000U);
+	parsed = record_parse(rec, REC_SIZE, &chan, &prod, &seq) == 0 &&
+		 seq == 100000000U;
+	check(parsed, "nine-digit sequence numbers round-trip");
+
+	record_init(rec, REC_SIZE, 0, 0, UINT_MAX);
+	parsed = record_parse(rec, REC_SIZE, &chan, &prod, &seq) == 0 &&
+		 seq == UINT_MAX;
+	check(parsed, "the full 32-bit sequence range round-trips");
 
 	record_init(rec, BENCH_REC_SIZE, 3, 1, 42);
 	parsed = record_parse(rec, BENCH_REC_SIZE, &chan, &prod, &seq) == 0 &&
