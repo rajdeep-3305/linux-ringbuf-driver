@@ -109,4 +109,6 @@ $ python3 tools/bench_report.py --write    # updates docs/RESULTS.md
 ```
 
 The script parses `bench-output.txt` into a markdown table: environment,
-throughput, CPU efficiency, syscall count and integrity counters.
+throughput, CPU efficiency, syscall count and integrity counters. Keep
+`--bench-secs` identical across a repeatability set; the report refuses to
+compute a spread when the logged windows differ.

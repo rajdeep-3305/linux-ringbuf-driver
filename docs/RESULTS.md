@@ -65,7 +65,7 @@ result, not a missed event.
 | 2 | 5.000 | 1271704 | 993.4 | 9.773 | 195 | 0 | PASS |
 | 3 | 2.021 | 501373 | 969.3 | 3.947 | 195 | 0 | PASS |
 
-Repeated on the same machine, kernel and build: 969.3 to 993.4 MiB/s (mean 984.1, run-to-run spread 2.4%). The spread is the number to quote, not the best run; both are useful mainly for before/after comparisons.
+Repeatability spread was not calculated because the runs used different benchmark windows (2.000 s, 5.000 s, 2.021 s). Use the same --bench-secs for every run.
 
 Each run rebuilds, loads the module, runs the full suite and unloads again.
 

@@ -37,6 +37,7 @@ ENVIRONMENT = [
     ("CPUs", r"^cpus:\s+(\d+)"),
     ("CPU", r"^cpu:\s+(.+)$"),
     ("Commit", r"^commit:\s+(\S+)"),
+    ("Harness args", r"^args:\s+(.+)$"),
     ("Channel capacity", r"capacity:\s+(\d+) bytes, watermark:\s+(\d+)%"),
 ]
 
@@ -103,14 +104,27 @@ def runs_table(runs):
 
 def throughput_spread(runs):
     """Worst case spread across runs, so a single number is not read as a constant."""
-    environment_patterns = [pattern for _, pattern in ENVIRONMENT[1:6]]
+    environment_patterns = [pattern for _, pattern in ENVIRONMENT[1:]]
     signatures = {
         tuple(search(pattern, text, default=None) for pattern in environment_patterns)
         for _, text in runs
     }
     if len(signatures) > 1:
         return ("\nRepeatability spread was not calculated because the logs do not "
-                "describe the same kernel, CPU, commit and channel capacity.\n")
+                "describe the same kernel, CPU, commit, harness arguments and "
+                "channel capacity.\n")
+
+    windows = []
+    for _, text in runs:
+        value = search(r"wall time\s+: ([0-9.]+) s", text, default=None)
+        if value:
+            windows.append(float(value))
+    if len(windows) == len(runs) and windows and max(windows) > 0 and \
+            (max(windows) - min(windows)) > 0.10 * max(windows):
+        return ("\nRepeatability spread was not calculated because the runs used "
+                "different benchmark windows ({}). Use the same --bench-secs for "
+                "every run.\n".format(
+                    ", ".join("{:.3f} s".format(window) for window in windows)))
 
     values = []
     for _, text in runs:
@@ -135,8 +149,8 @@ def render(runs):
     text = runs[0][1]
     sources = [name for name, _ in runs]
 
-    capacity = search(ENVIRONMENT[5][1], text)
-    watermark = search(ENVIRONMENT[5][1], text, 2)
+    capacity = search(ENVIRONMENT[6][1], text)
+    watermark = search(ENVIRONMENT[6][1], text, 2)
 
     env_rows = [
         (ENVIRONMENT[0][0], search(ENVIRONMENT[0][1], text)),
@@ -144,7 +158,8 @@ def render(runs):
         (ENVIRONMENT[2][0], search(ENVIRONMENT[2][1], text)),
         (ENVIRONMENT[3][0], search(ENVIRONMENT[3][1], text)),
         (ENVIRONMENT[4][0], search(ENVIRONMENT[4][1], text)),
-        (ENVIRONMENT[5][0], "{} bytes ({}% high-watermark)".format(
+        (ENVIRONMENT[5][0], search(ENVIRONMENT[5][1], text)),
+        (ENVIRONMENT[6][0], "{} bytes ({}% high-watermark)".format(
             capacity, watermark)),
     ]
 

@@ -167,8 +167,10 @@ modules - see [`docs/VALIDATION.md`](docs/VALIDATION.md) for what each check
 would catch, how to run KASAN/lockdep variants, and what is *not* covered.
 
 Latest measured numbers: [`docs/RESULTS.md`](docs/RESULTS.md), including a
-repeatability table across three runs (969-993 MiB/s, 2.4% spread, no integrity
-violations in any run). Regenerate it with:
+three-run table (969-993 MiB/s, no integrity violations in any run). The
+committed runs used different benchmark windows, so the report does not quote a
+spread; rerun all three with the same `--bench-secs` before comparing them.
+Regenerate it with:
 
 ```console
 $ sudo ./benchmark.sh --bench-secs 5 --log bench-output-1.txt   # and -2, -3, ...

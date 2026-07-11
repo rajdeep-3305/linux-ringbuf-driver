@@ -87,6 +87,11 @@ ls -l /dev/ringbuf[0-3]
 	if git rev-parse --short HEAD >/dev/null 2>&1; then
 		echo "commit:      $(git rev-parse --short HEAD)"
 	fi
+	if [ "${#ARGS[@]}" -gt 0 ]; then
+		echo "args:        ${ARGS[*]}"
+	else
+		echo "args:        none"
+	fi
 	if [ -r /proc/cpuinfo ]; then
 		awk -F: '/^model name/ { print "cpu:        " $2; exit }' \
 			/proc/cpuinfo
