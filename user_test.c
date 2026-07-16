@@ -45,6 +45,10 @@
 
 #include "ringbuf_ioctl.h"
 
+/* The ioctl ABI promises a fixed 80-byte layout on every target. */
+_Static_assert(sizeof(struct ringbuf_status) == 80,
+	       "struct ringbuf_status must stay 80 bytes");
+
 #define REC_SIZE 64
 #define VERIFY_CHANNELS 2
 #define PRODUCERS_PER_CHANNEL 2

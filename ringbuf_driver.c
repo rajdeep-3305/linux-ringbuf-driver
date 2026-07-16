@@ -553,6 +553,9 @@ static int __init ringbuf_init(void)
 	int ret;
 	int i;
 
+	/* The UAPI promises 80 bytes with no implicit padding; keep it honest. */
+	BUILD_BUG_ON(sizeof(struct ringbuf_status) != 80);
+
 	if (buffer_size < MIN_CAPACITY || buffer_size > MAX_CAPACITY ||
 	    !is_power_of_2(buffer_size)) {
 		pr_err("ringbuf: buffer_size=%d must be a power of two between %d and %d\n",
