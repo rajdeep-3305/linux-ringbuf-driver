@@ -68,6 +68,7 @@ static atomic_bool g_watchdog_tripped;
 static atomic_uint g_records_ok;
 static atomic_uint g_records_bad;
 static atomic_uint g_write_errors;
+static atomic_uint g_threads_started;
 static atomic_uint g_threads_exited;
 static atomic_uint g_epoll_wakeups;
 
@@ -356,11 +357,14 @@ static void watchdog_disarm(void)
 
 /*
  * Interrupt the blocking readers and writers: the driver's interruptible waits
- * make them return -EINTR, so the harness always terminates cleanly.
+ * make them return -EINTR, so the harness always terminates cleanly. The target
+ * is the cumulative number of started workers, not "current exits plus n":
+ * a worker that failed to open the device has already exited, and waiting for
+ * one more exit would always stall until the timeout.
  */
 static void stop_workers(pthread_t *threads, int n)
 {
-	unsigned int target = atomic_load(&g_threads_exited) + (unsigned int)n;
+	unsigned int target = atomic_load(&g_threads_started);
 	int i, round;
 
 	atomic_store(&g_shutdown, true);
@@ -374,7 +378,7 @@ static void stop_workers(pthread_t *threads, int n)
 	}
 
 	fprintf(stderr,
-		"  [warn] %d worker(s) did not stop after the signal storm\n",
+		"  [warning] %d worker(s) did not stop after the signal storm\n",
 		n);
 }
 
@@ -401,11 +405,14 @@ static void *producer_thread(void *arg)
 	unsigned int i = 0;
 	int fd;
 
+	atomic_fetch_add(&g_threads_started, 1);
+
 	fd = open(pa->path, O_WRONLY);
 	if (fd < 0) {
 		fprintf(stderr, "producer ch%d: open(%s): %s\n", pa->channel,
 			pa->path, strerror(errno));
 		atomic_fetch_add(&g_write_errors, 1);
+		atomic_fetch_add(&g_threads_exited, 1);
 		return NULL;
 	}
 
@@ -436,6 +443,7 @@ static void *producer_thread(void *arg)
 	}
 
 	close(fd);
+	atomic_fetch_add(&g_threads_exited, 1);
 
 	return NULL;
 }
@@ -458,6 +466,8 @@ static void *verify_consumer_thread(void *arg)
 	struct seq_tracker trackers[MAX_PRODUCERS] = { 0 };
 	char rec[BENCH_REC_SIZE + 1];
 	int fd;
+
+	atomic_fetch_add(&g_threads_started, 1);
 
 	fd = open(ca->path, O_RDONLY);
 	if (fd < 0) {
@@ -521,6 +531,8 @@ static void *epoll_reader_thread(void *arg)
 	char rec[REC_SIZE + 1];
 	int epfd, fd;
 	int i;
+
+	atomic_fetch_add(&g_threads_started, 1);
 
 	epfd = epoll_create1(0);
 	fd = open(ea->path, O_RDONLY | O_NONBLOCK);
