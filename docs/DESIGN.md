@@ -148,6 +148,8 @@ The interesting failure modes of a ring buffer are silent: a dropped record, a
 duplicated record, a torn record, a swapped pair. Counting `write()` calls
 cannot detect any of them, so the harness (`user_test.c`) writes self-describing
 records, verifies each one on the read side, and fails the run on any deviation.
-The record codec itself has a device-free self test (`--selftest`) that runs in
-CI, so a broken verifier cannot hide corruption. `docs/VALIDATION.md` lists what
-each section would catch.
+A final section moves a known 1 MiB stream with random-sized reads and writes,
+so partial reads and odd wrap offsets are covered even though the record tests
+use fixed sizes. The record codec itself has a device-free self test
+(`--selftest`) that runs in CI, so a broken verifier cannot hide corruption.
+`docs/VALIDATION.md` lists what each section would catch.

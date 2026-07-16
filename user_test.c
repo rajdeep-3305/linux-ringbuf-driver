@@ -12,6 +12,7 @@
  *   5. benchmark          - channel 3: timed 4 KiB record stream, MiB/s and
  *                           CPU-time efficiency
  *   6. sysfs              - telemetry snapshot, watermark and clear controls
+ *   7. byte stream        - partial reads and random-sized write/read pairs
  *
  * Every phase runs under a watchdog: if a phase overruns its budget, the
  * workers are interrupted with SIGUSR1 and the run fails instead of hanging.
@@ -54,6 +55,8 @@
 #define BENCH_REC_SIZE 4096
 #define BENCH_PRODUCERS 2
 #define DEFAULT_BENCH_SECS 2U
+#define STREAM_BYTES (1024 * 1024)
+#define STREAM_MAX_CHUNK 8192
 #define MAX_PRODUCERS 4
 #define MAX_THREADS 8
 #define PHASE_TIMEOUT_SECS 30.0
@@ -101,6 +104,19 @@ static double monotonic_now(void)
 
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
+}
+
+/* Deterministic pseudo-random numbers keep a failing run reproducible. */
+static unsigned int stream_random(unsigned int *state)
+{
+	unsigned int x = *state;
+
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	*state = x;
+
+	return x;
 }
 
 static void record_init(char *rec, size_t size, int chan, int prod,
@@ -610,7 +626,7 @@ static void section_error_paths(int channel)
 	ssize_t n;
 	int nbfd;
 
-	printf("\n[1/6] Error paths and boundaries (channel %d)\n", channel);
+	printf("\n[1/7] Error paths and boundaries (channel %d)\n", channel);
 
 	snprintf(path, sizeof(path), "/dev/ringbuf%d", channel);
 	nbfd = open(path, O_RDWR | O_NONBLOCK);
@@ -746,7 +762,7 @@ static void section_ioctl_semantics(int channel)
 	int fd;
 	int i;
 
-	printf("\n[2/6] ioctl semantics: CLEAR vs RESET\n");
+	printf("\n[2/7] ioctl semantics: CLEAR vs RESET\n");
 
 	snprintf(path, sizeof(path), "/dev/ringbuf%d", channel);
 	fd = open(path, O_RDWR | O_NONBLOCK);
@@ -817,7 +833,7 @@ static void section_integrity(void)
 	int ch, i;
 	int ctl;
 
-	printf("\n[3/6] Data integrity: %d channels x %d producers x %u records\n",
+	printf("\n[3/7] Data integrity: %d channels x %d producers x %u records\n",
 	       VERIFY_CHANNELS, PRODUCERS_PER_CHANNEL, g_records_per_producer);
 
 	/* A full channel must not prevent a different channel from progressing. */
@@ -976,7 +992,7 @@ static void section_epoll(void)
 	int epfd, fd;
 	int nfds;
 
-	printf("\n[4/6] epoll: EPOLLIN|EPOLLET reader and EPOLLOUT transitions\n");
+	printf("\n[4/7] epoll: EPOLLIN|EPOLLET reader and EPOLLOUT transitions\n");
 
 	snprintf(path, sizeof(path), "/dev/ringbuf%d", EPOLL_CHANNEL);
 	fd = open(path, O_RDWR);
@@ -1133,7 +1149,7 @@ static void section_benchmark(unsigned int seconds)
 	int ctl;
 	int i;
 
-	printf("\n[5/6] Benchmark: %d producers x %u KiB records for %u s\n",
+	printf("\n[5/7] Benchmark: %d producers x %u KiB records for %u s\n",
 	       BENCH_PRODUCERS, BENCH_REC_SIZE / 1024, seconds);
 
 	snprintf(path, sizeof(path), "/dev/ringbuf%d", BENCH_CHANNEL);
@@ -1302,7 +1318,7 @@ static void section_sysfs(void)
 	int rc;
 	int fd = -1;
 
-	printf("\n[6/6] sysfs telemetry and controls\n");
+	printf("\n[6/7] sysfs telemetry and controls\n");
 
 	snprintf(path, sizeof(path), "/sys/class/ringbuf_class/ringbuf0/stats");
 	f = fopen(path, "r");
@@ -1377,6 +1393,152 @@ static void section_sysfs(void)
 		check(sysfs_write(path, "0\n") == -EINVAL,
 		      "clear rejects 0 with EINVAL");
 	}
+}
+
+/*
+ * The driver is a byte stream, not a message queue: reads may be shorter than
+ * a write and may cross write boundaries. This section verifies that contract
+ * with a known 100-byte transfer and then with random-sized transfers.
+ */
+static void section_byte_stream(int channel)
+{
+	struct ringbuf_status st;
+	unsigned char *expect;
+	unsigned char *rbuf;
+	unsigned long written = 0;
+	unsigned long read_total = 0;
+	unsigned int rng = 0x9e3779b9U;
+	size_t max_chunk;
+	char path[32];
+	bool data_ok = true;
+	bool stream_ok;
+	bool totals_ok;
+	ssize_t n;
+	size_t i;
+	int fd;
+
+	printf("\n[7/7] Byte stream: partial reads and random-size transfers\n");
+
+	if (!g_capacity) {
+		check(false, "channel capacity is known");
+		return;
+	}
+
+	max_chunk = g_capacity < STREAM_MAX_CHUNK ? g_capacity : STREAM_MAX_CHUNK;
+	expect = malloc(STREAM_BYTES);
+	rbuf = malloc(max_chunk);
+	if (!expect || !rbuf) {
+		check(false, "allocate byte-stream buffers");
+		free(expect);
+		free(rbuf);
+		return;
+	}
+
+	for (i = 0; i < STREAM_BYTES; i++)
+		expect[i] = (unsigned char)(stream_random(&rng) >> 24);
+
+	snprintf(path, sizeof(path), "/dev/ringbuf%d", channel);
+	fd = open(path, O_RDWR | O_NONBLOCK);
+	if (fd < 0) {
+		check(false, "open(device)");
+		free(expect);
+		free(rbuf);
+		return;
+	}
+
+	if (!ioctl_ok(fd, RINGBUF_IOCTL_RESET, "RESET byte-stream channel")) {
+		check(false, "reset byte-stream channel");
+		close(fd);
+		free(expect);
+		free(rbuf);
+		return;
+	}
+
+	/* A read may be short: it consumes bytes, not records. */
+	check(xwrite(fd, expect, 100) == 100, "100-byte write is accepted");
+	n = read(fd, rbuf, 40);
+	check(n == 40 && memcmp(rbuf, expect, 40) == 0,
+	      "read(40) returns the first 40 bytes");
+	n = read(fd, rbuf, 60);
+	check(n == 60 && memcmp(rbuf, expect + 40, 60) == 0,
+	      "read(60) returns the remaining 60 bytes");
+	errno = 0;
+	n = read(fd, rbuf, 1);
+	check(n < 0 && errno == EAGAIN,
+	      "the channel is empty after the partial reads");
+
+	if (!ioctl_ok(fd, RINGBUF_IOCTL_RESET, "RESET before random stream")) {
+		check(false, "reset before random stream");
+		close(fd);
+		free(expect);
+		free(rbuf);
+		return;
+	}
+
+	/* Mix write and read sizes so every wrap offset is exercised. */
+	while (read_total < STREAM_BYTES) {
+		if (written < STREAM_BYTES) {
+			size_t chunk = 1 + stream_random(&rng) % max_chunk;
+
+			if (chunk > STREAM_BYTES - written)
+				chunk = STREAM_BYTES - written;
+
+			n = write(fd, expect + written, chunk);
+			if (n == (ssize_t)chunk) {
+				written += chunk;
+				continue;
+			}
+			if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+				/* The ring is full; drain it below. */
+			} else {
+				check(false, "random-size write failed");
+				data_ok = false;
+				break;
+			}
+		}
+
+		{
+			size_t chunk = 1 + stream_random(&rng) % max_chunk;
+
+			if (chunk > STREAM_BYTES - read_total)
+				chunk = STREAM_BYTES - read_total;
+
+			n = read(fd, rbuf, chunk);
+			if (n > 0) {
+				if (memcmp(rbuf, expect + read_total,
+					   (size_t)n) != 0) {
+					data_ok = false;
+					break;
+				}
+				read_total += (unsigned long)n;
+			} else if (n < 0 &&
+				   (errno == EAGAIN || errno == EWOULDBLOCK)) {
+				if (written >= STREAM_BYTES) {
+					check(false, "buffered data is unavailable");
+					data_ok = false;
+					break;
+				}
+			} else {
+				check(false, "random-size read failed");
+				data_ok = false;
+				break;
+			}
+		}
+	}
+
+	stream_ok = data_ok && written == STREAM_BYTES &&
+		    read_total == STREAM_BYTES;
+	check(stream_ok, "random-size writes and reads arrive byte-for-byte intact");
+
+	st = status_or_die(fd);
+	totals_ok = st.total_written == STREAM_BYTES &&
+		    st.total_read == STREAM_BYTES;
+	totals_ok = totals_ok && st.count == 0;
+	check(totals_ok, "byte counters and count match the random stream");
+
+	close(fd);
+	free(expect);
+	free(rbuf);
 }
 
 /* ========================================================================= */
@@ -1552,8 +1714,9 @@ int main(int argc, char **argv)
 		if (bench_secs)
 			section_benchmark(bench_secs);
 		else
-			printf("\n[5/6] Benchmark skipped (--bench-secs 0)\n");
+			printf("\n[5/7] Benchmark skipped (--bench-secs 0)\n");
 		section_sysfs();
+		section_byte_stream(BENCH_CHANNEL);
 	}
 
 	for (i = 0; i < NUM_CHANNELS; i++)

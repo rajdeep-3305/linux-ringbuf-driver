@@ -148,6 +148,7 @@ read sizes must provide their own framing.
 | 4 | `epoll`: `EPOLLIN\|EPOLLET` reader with verification, wakeup count, `EPOLLOUT` empty -> full -> cleared transitions |
 | 5 | Benchmark: timed 4 KiB record stream, MiB/s, CPU time, bytes per CPU-second, syscalls - all records still verified |
 | 6 | sysfs: telemetry snapshot, watermark bounds, `clear` semantics |
+| 7 | Byte stream: partial reads and random-sized write/read transfers against a known stream |
 
 Every phase runs under a watchdog that interrupts the workers with `SIGUSR1`
 and reports a failure instead of hanging. `--selftest` validates the verifier

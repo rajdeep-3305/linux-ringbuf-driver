@@ -48,6 +48,7 @@ producer and sequence number, and verifies every single one on the read side.
 | 4. epoll | `EPOLLIN\|EPOLLET` reader verifying every record, wakeup count, `EPOLLOUT` transitions empty -> full -> cleared | Missing/extra wakeups, readiness that does not follow the data, control paths that do not wake waiters |
 | 5. Benchmark | Timed 4 KiB stream, wall clock + `getrusage`, MiB/s, bytes per CPU-second, syscall count, all records verified | Performance regressions and, more importantly, data corruption under load |
 | 6. sysfs | Telemetry snapshot, watermark bounds (`0`, `100`, non-numeric all rejected), current-data watermark recomputation, `clear` semantics | Validation gaps on the control interface |
+| 7. Byte stream | 100-byte write read back as 40 + 60 bytes, then 1 MiB of pseudo-random data moved with random-sized reads and writes | Partial reads, write boundaries, and odd head/tail offsets that fixed-size record tests cannot reach |
 
 Every phase runs under a watchdog. If a phase overruns its budget the workers
 receive `SIGUSR1`, blocking syscalls return `-EINTR` (the driver's waits are
