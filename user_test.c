@@ -49,6 +49,13 @@
 _Static_assert(sizeof(struct ringbuf_status) == 80,
 	       "struct ringbuf_status must stay 80 bytes");
 
+/*
+ * The signal handler stores flags, and only lock-free atomics are safe to use
+ * in one. Refuse to build on a target where that would take a lock.
+ */
+_Static_assert(ATOMIC_BOOL_LOCK_FREE == 2,
+	       "signal handler needs lock-free atomic_bool");
+
 #define REC_SIZE 64
 #define VERIFY_CHANNELS 2
 #define PRODUCERS_PER_CHANNEL 2
