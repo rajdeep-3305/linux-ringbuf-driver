@@ -503,6 +503,13 @@ static void *verify_consumer_thread(void *arg)
 			atomic_fetch_add(&g_records_bad, 1);
 			break;
 		}
+		if (n == 0) {
+			/* EOF is not expected, but do not spin if it happens. */
+			fprintf(stderr, "consumer ch%d: unexpected EOF\n",
+				ca->channel);
+			atomic_fetch_add(&g_records_bad, 1);
+			break;
+		}
 
 		rec[n] = '\0';
 
@@ -602,6 +609,11 @@ static void *epoll_reader_thread(void *arg)
 						continue;
 					fprintf(stderr, "epoll read: %s\n",
 						strerror(errno));
+					atomic_fetch_add(&g_records_bad, 1);
+					break;
+				}
+				if (n == 0) {
+					/* Do not spin on an unexpected EOF. */
 					atomic_fetch_add(&g_records_bad, 1);
 					break;
 				}
