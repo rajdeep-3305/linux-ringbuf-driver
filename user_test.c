@@ -1317,16 +1317,20 @@ static int sysfs_read_int(const char *path, int *out)
 static int sysfs_write(const char *path, const char *val)
 {
 	FILE *f = fopen(path, "w");
+	int saved = 0;
 	int rc;
 
 	if (!f)
 		return errno == EACCES ? -EACCES : -errno;
 
 	rc = fprintf(f, "%s", val);
-	if (fclose(f) != 0 || rc < 0)
-		return -errno;
+	if (rc < 0)
+		saved = errno;
+	/* fclose() may set errno itself, so keep the first failure. */
+	if (fclose(f) != 0 && !saved)
+		saved = errno;
 
-	return 0;
+	return saved ? -saved : 0;
 }
 
 static void section_sysfs(void)
