@@ -116,5 +116,9 @@ format:
 	clang-format -i ringbuf_driver.c ringbuf_ioctl.h user_test.c
 
 clean:
-	$(MAKE) -C $(KDIR) M=$(PWD) $(KBUILD_ARGS) clean
+	@if [ -d "$(KDIR)" ]; then \
+		$(MAKE) -C $(KDIR) M=$(PWD) $(KBUILD_ARGS) clean; \
+	else \
+		echo "kernel build directory not found, skipping module clean"; \
+	fi
 	rm -f $(HARNESS)
