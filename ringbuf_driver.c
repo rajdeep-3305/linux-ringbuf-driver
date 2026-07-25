@@ -323,9 +323,9 @@ static __poll_t ringbuf_poll(struct file *filp, poll_table *wait)
 	poll_wait(filp, &chan->write_queue, wait);
 
 	buffered = READ_ONCE(chan->count);
-	if (buffered > 0)
+	if ((filp->f_mode & FMODE_READ) && buffered > 0)
 		mask |= EPOLLIN | EPOLLRDNORM;
-	if (buffered < chan->capacity)
+	if ((filp->f_mode & FMODE_WRITE) && buffered < chan->capacity)
 		mask |= EPOLLOUT | EPOLLWRNORM;
 
 	return mask;
