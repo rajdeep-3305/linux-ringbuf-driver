@@ -109,7 +109,10 @@ set -e
 [ "$HARNESS_STATUS" -eq 0 ] || FAIL=1
 
 info "sysfs sample (channel 0)"
-cat /sys/class/ringbuf_class/ringbuf0/stats
+if ! cat /sys/class/ringbuf_class/ringbuf0/stats; then
+	echo "error: cannot read the channel 0 stats node" >&2
+	FAIL=1
+fi
 
 info "rejecting invalid sysfs input (expected to fail)"
 if $SUDO sh -c 'echo 0 > /sys/class/ringbuf_class/ringbuf0/watermark' 2>/dev/null; then
