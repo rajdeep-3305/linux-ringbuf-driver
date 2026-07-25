@@ -59,7 +59,7 @@ jobs:
       - name: Sparse
         run: make KDIR="$KDIR" C=1 modules
 
-      - name: checkpatch (informational)
+      - name: checkpatch (errors fail, warnings informational)
         run: |
           CHECKPATCH="$KDIR/scripts/checkpatch.pl"
           if [ ! -f "$CHECKPATCH" ]; then
@@ -70,11 +70,17 @@ jobs:
               || { echo "download failed, skipping style check"; exit 0; }
             chmod +x "$CHECKPATCH"
           fi
-          status=0
+          errors=0
           for f in ringbuf_driver.c user_test.c ringbuf_ioctl.h; do
             echo "::group::$f"
-            perl "$CHECKPATCH" --no-tree --strict --no-signoff -f "$f" \
-              | grep -E "^(ERROR|WARNING|CHECK|total):" || true
+            out=$(perl "$CHECKPATCH" --no-tree --strict --no-signoff -f "$f" || true)
+            echo "$out" | grep -E "^(ERROR|WARNING|CHECK|total):" || true
+            if echo "$out" | grep -q "^ERROR:"; then
+              errors=$((errors + 1))
+            fi
             echo "::endgroup::"
           done
-          exit "$status"
+          if [ "$errors" -ne 0 ]; then
+            echo "checkpatch reported errors in $errors file(s)"
+            exit 1
+          fi
