@@ -213,7 +213,7 @@ static ssize_t clear_store(struct device *dev, struct device_attribute *attr,
 	mutex_unlock(&chan->lock);
 
 	wake_up_interruptible(&chan->write_queue);
-	pr_info("ringbuf%d: buffer flushed through sysfs\n", chan->id);
+	pr_info_ratelimited("ringbuf%d: buffer flushed through sysfs\n", chan->id);
 
 	return count;
 }
@@ -260,7 +260,7 @@ static ssize_t watermark_store(struct device *dev,
 	chan->high_watermark_hit = chan->count >= chan->watermark_bytes;
 	mutex_unlock(&chan->lock);
 
-	pr_info("ringbuf%d: watermark threshold set to %u%%\n", chan->id, val);
+	pr_info_ratelimited("ringbuf%d: watermark threshold set to %u%%\n", chan->id, val);
 
 	return count;
 }
@@ -500,7 +500,7 @@ static long ringbuf_ioctl(struct file *filp, unsigned int cmd,
 		mutex_unlock(&chan->lock);
 		wake_up_interruptible(&chan->write_queue);
 
-		pr_info("ringbuf%d: channel %s through ioctl\n", chan->id,
+		pr_info_ratelimited("ringbuf%d: channel %s through ioctl\n", chan->id,
 			cmd == RINGBUF_IOCTL_RESET ? "reset" : "cleared");
 
 		return 0;
