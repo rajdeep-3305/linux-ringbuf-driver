@@ -18,6 +18,7 @@ user_test
 
 # Tooling and run artefacts
 .serena/
+.checkpatch-camelcase.*
 bench-output*.txt
 *.log
 
