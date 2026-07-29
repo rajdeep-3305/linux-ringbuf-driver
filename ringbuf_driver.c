@@ -666,6 +666,7 @@ static void __exit ringbuf_exit(void)
 		g_channels[i].device_node = NULL;
 		kfree(g_channels[i].buffer);
 		g_channels[i].buffer = NULL;
+		mutex_destroy(&g_channels[i].lock);
 	}
 
 	class_destroy(g_class);
