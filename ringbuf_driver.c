@@ -461,6 +461,7 @@ static long ringbuf_ioctl(struct file *filp, unsigned int cmd,
 {
 	struct ringbuf_channel *chan = filp->private_data;
 	struct ringbuf_status status;
+	const char *action;
 
 	if (!chan)
 		return -ENODEV;
@@ -500,8 +501,9 @@ static long ringbuf_ioctl(struct file *filp, unsigned int cmd,
 		mutex_unlock(&chan->lock);
 		wake_up_interruptible(&chan->write_queue);
 
-		pr_info_ratelimited("ringbuf%d: channel %s through ioctl\n", chan->id,
-			cmd == RINGBUF_IOCTL_RESET ? "reset" : "cleared");
+		action = cmd == RINGBUF_IOCTL_RESET ? "reset" : "cleared";
+		pr_info_ratelimited("ringbuf%d: channel %s through ioctl\n",
+				    chan->id, action);
 
 		return 0;
 

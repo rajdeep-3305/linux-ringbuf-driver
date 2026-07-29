@@ -32,6 +32,7 @@
 #include <limits.h>
 #include <pthread.h>
 #include <signal.h>
+#include <assert.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -46,15 +47,15 @@
 #include "ringbuf_ioctl.h"
 
 /* The ioctl ABI promises a fixed 80-byte layout on every target. */
-_Static_assert(sizeof(struct ringbuf_status) == 80,
-	       "struct ringbuf_status must stay 80 bytes");
+static_assert(sizeof(struct ringbuf_status) == 80,
+	      "struct ringbuf_status must stay 80 bytes");
 
 /*
  * The signal handler stores flags, and only lock-free atomics are safe to use
  * in one. Refuse to build on a target where that would take a lock.
  */
-_Static_assert(ATOMIC_BOOL_LOCK_FREE == 2,
-	       "signal handler needs lock-free atomic_bool");
+static_assert(ATOMIC_BOOL_LOCK_FREE == 2,
+	      "signal handler needs lock-free atomic_bool");
 
 #define REC_SIZE 64
 #define VERIFY_CHANNELS 2
